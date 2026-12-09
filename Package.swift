@@ -107,8 +107,12 @@ let package = Package(
                 .copy("Resources/PrivacyInfo.xcprivacy"),
             ],
             // Plozz's Xcode package graph does not forward transitive trait defines.
-            // This integration fork compiles the curve fold; host load policy gates use.
-            swiftSettings: [.define("DolbyVisionFelCurves")],
+            // Preserve the curve path and compile the full composer for the iOS self-build.
+            // The host's load policy selects the route.
+            swiftSettings: [
+                .define("DolbyVisionFelCurves"),
+                .define("DualLayerDolbyVision", .when(platforms: [.iOS])),
+            ],
             linkerSettings: [
                 // Rust's unstable implementation symbols are not the framework ABI.
                 // Keeping them exported retains unused std::process code on iOS/tvOS.
