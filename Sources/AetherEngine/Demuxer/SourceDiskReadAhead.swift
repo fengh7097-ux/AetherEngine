@@ -30,6 +30,13 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             self.etag = etag
             size = total
         }
+
+        func applyConditions(to request: inout URLRequest) {
+            // Strong validators apply to the selected resource's URI. Let a stable resolver
+            // redirect again, without asking the resolver itself to honor the CDN's ETag.
+            request.setValue(request.url == url ? etag : nil, forHTTPHeaderField: "If-Match")
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
     }
 
     enum ReadResult {
@@ -68,6 +75,8 @@ final class SourceDiskReadAhead: @unchecked Sendable {
     private var failure: ReadResult?
     private var reading: Set<URL> = []
     private var activeRange: Range<Int64>?
+    /// A seek can supersede a range while it acquires a slot, or before its task completes.
+    private var activeRangeWasSuperseded = false
     private var activeRequest: URLSessionDataTask?
 
     init?(representation: Representation, requestedBytes: Int, headers: [String: String],
@@ -142,9 +151,13 @@ final class SourceDiskReadAhead: @unchecked Sendable {
     func move(to offset: Int64) {
         condition.lock()
         cursor = offset
-        let request = activeRange.map { range in
-            !range.contains(frontierLocked(from: offset)) ? activeRequest : nil
-        } ?? nil
+        let request: URLSessionDataTask?
+        if let range = activeRange, !range.contains(frontierLocked(from: offset)) {
+            activeRangeWasSuperseded = true
+            request = activeRequest
+        } else {
+            request = nil
+        }
         condition.broadcast()
         condition.unlock()
         request?.cancel()
@@ -305,6 +318,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                 if count > 0 {
                     let result = start..<(start + count)
                     activeRange = result
+                    activeRangeWasSuperseded = false
                     condition.unlock()
                     return result
                 }
@@ -340,11 +354,12 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                                           allowOvercommit: false, shouldAbort: { [self] in
                                               condition.lock()
                                               defer { condition.unlock() }
-                                              return closed || failure != nil
+                                              return closed || failure != nil || activeRangeWasSuperseded
                                                   || !range.contains(frontierLocked(from: cursor))
                                           }) else {
             condition.lock()
-            if let demand = waitingForOffset, range.contains(demand), !closed, failure == nil {
+            if !activeRangeWasSuperseded, let demand = waitingForOffset, range.contains(demand),
+               !closed, failure == nil {
                 failure = .fallback
                 condition.broadcast()
             }
@@ -362,14 +377,14 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             request.setValue(value, forHTTPHeaderField: key)
         }
         request.setValue("bytes=\(wireRange.lowerBound)-\(wireRange.upperBound - 1)", forHTTPHeaderField: "Range")
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        request.setValue(representation.etag, forHTTPHeaderField: "If-Match")
+        representation.applyConditions(to: &request)
         let receiver = BodyReceiver(representation: representation, range: wireRange,
                                     context: diagnosticContext, onReceive: onReceive)
         let task = session.dataTask(with: request)
         task.delegate = receiver
         condition.lock()
-        guard !closed, failure == nil, range.contains(frontierLocked(from: cursor)) else {
+        guard !closed, failure == nil, !activeRangeWasSuperseded,
+              range.contains(frontierLocked(from: cursor)) else {
             condition.unlock()
             task.cancel()
             return
@@ -382,28 +397,38 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             if isClosed { return }
             if DispatchTime.now() >= deadline {
                 task.cancel()
-                recordFailure(.fallback)
+                completeFetch(range, data: nil, representationChanged: false)
                 return
             }
         }
 
-        condition.lock()
-        let needed = !closed && failure == nil && range.contains(frontierLocked(from: cursor))
-        condition.unlock()
-        if receiver.changed {
-            recordFailure(.representationChanged)
-        } else if let bytes = receiver.completeBody, needed {
-            if bytes.starts(with: overlap) {
-                commit(overlap.isEmpty ? bytes : bytes.dropFirst(overlap.count), at: range.lowerBound)
-            } else {
-                recordFailure(.representationChanged)
-            }
-        } else if needed {
-            if let status = receiver.status, AVIOReader.isRateLimitStatus(status) {
-                budget.noteRefusal(for: origin, status: status)
-            }
-            recordFailure(.fallback)
+        if let status = receiver.status, AVIOReader.isRateLimitStatus(status) {
+            budget.noteRefusal(for: origin, status: status)
         }
+        let overlapDisagreed = receiver.completeBody.map { !$0.starts(with: overlap) } ?? false
+        let data = receiver.completeBody.map { overlap.isEmpty ? $0 : $0.dropFirst(overlap.count) }
+        completeFetch(range, data: data, representationChanged: receiver.changed || overlapDisagreed)
+    }
+
+    private func completeFetch(_ range: Range<Int64>, data: Data?, representationChanged: Bool) {
+        // Keep the disposition and the seek's cancellation decision under one lock.
+        condition.lock()
+        guard !closed, failure == nil, !activeRangeWasSuperseded else {
+            condition.unlock()
+            return
+        }
+        if representationChanged {
+            failure = .representationChanged
+        } else if range.contains(frontierLocked(from: cursor)) {
+            if let data {
+                condition.unlock()
+                commit(data, at: range.lowerBound)
+                return
+            }
+            failure = .fallback
+        }
+        condition.broadcast()
+        condition.unlock()
     }
 
     private func precedingBytes(endingAt offset: Int64) -> Data {

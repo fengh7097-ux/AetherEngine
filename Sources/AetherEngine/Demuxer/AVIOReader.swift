@@ -893,6 +893,13 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private var cachedSourceRejected = false
     private var sourceDiskReadAhead: SourceDiskReadAhead?
 
+    var sourceRepresentationNeedsReload: Bool {
+        guard sourceDiskReadAheadBytes != nil else { return false }
+        winCond.lock()
+        defer { winCond.unlock() }
+        return cachedSourceRejected
+    }
+
     var sourceDiskReadAheadStatus: SourceDiskReadAheadStatus? {
         guard sourceDiskReadAheadBytes != nil, !isClosed else { return nil }
         winCond.lock()
@@ -3295,6 +3302,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 if isLive {
                     return totalRead > 0 ? Int32(totalRead) : FFmpegErr.eio
                 }
+                if Self.isResolvedExpiryStatus(status) {
+                    winCond.lock()
+                    if sourceDiskRepresentation != nil { cachedSourceRejected = true }
+                    winCond.unlock()
+                }
                 return totalRead > 0 ? Int32(totalRead) : -1
             }
             let backoffStreak = refusal.streak
@@ -4495,7 +4507,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
         if isClosed { return }
 
-        var request = URLRequest(engineURL: diskRepresentation?.url ?? connectionURL(generation: generation))
+        var request = URLRequest(engineURL: connectionURL(generation: generation))
         // #93 residual: a bounded open connection asks for a finite range so an origin that dribbles
         // the open-ended `bytes=0-` stream serves it as a fast finite GET. The 206 Content-Range still
         // carries the total size, so fileSize resolution (issue #70) is unaffected.
@@ -4517,8 +4529,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         request.timeoutInterval = 0  // long-lived; stalls handled by the reader
         applyExtraHeaders(&request)
         if let identity = diskRepresentation {
-            request.setValue(identity.etag, forHTTPHeaderField: "If-Match")
-            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            identity.applyConditions(to: &request)
         }
 
         // #377: take the origin slot before the connection goes on the link. The pump is the one
@@ -4551,7 +4562,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 generation: generation,
                 extraHeaders: headers(for: request.url),
                 ticket: ticket,
-                originURL: requestURLForBudget
+                originURL: requestURLForBudget,
+                diskRepresentation: diskRepresentation
             )
             let task = (persistentRequestSession ?? Self.persistentSession).dataTask(with: request)
             task.delegate = delegate
@@ -5032,7 +5044,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 cachedSourceRejected = true
                 winCond.broadcast()
                 winCond.unlock()
-                EngineLog.emit("[SourceDiskReadAhead] fallback response did not match the pinned representation", category: .demux)
+                EngineLog.emit("[SourceDiskReadAhead] fallback response did not match the pinned representation; a new load is required", category: .demux)
                 return false
             }
             openingDiskRepresentation = representation
@@ -6377,15 +6389,18 @@ private final class PersistentReadDelegate: NSObject, URLSessionDataDelegate, @u
     private var ticket: OriginRequestBudget.Ticket?
     /// The URL this connection was opened against, for the one-per-origin transport line.
     private let originURL: URL
+    private let diskRepresentation: SourceDiskReadAhead.Representation?
 
     init(reader: AVIOReader, diagnosticContext: SourceNetworkDiagnostics.Context?, generation: Int, extraHeaders: [String: String],
-         ticket: OriginRequestBudget.Ticket?, originURL: URL) {
+         ticket: OriginRequestBudget.Ticket?, originURL: URL,
+         diskRepresentation: SourceDiskReadAhead.Representation?) {
         self.sourceTrace = .init(role: .persistentRead, context: diagnosticContext)
         self.reader = reader
         self.generation = generation
         self.extraHeaders = extraHeaders
         self.ticket = ticket
         self.originURL = originURL
+        self.diskRepresentation = diskRepresentation
     }
 
     /// Backstop. A slot that is never returned would cap this origin one lower for the life of the
@@ -6421,8 +6436,9 @@ private final class PersistentReadDelegate: NSObject, URLSessionDataDelegate, @u
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         sourceTrace.redirect(task: task, response: response, request: request)
-        completionHandler(redirectPreservingHeaders(
-            task: task, newRequest: request, extraHeaders: extraHeaders))
+        var next = redirectPreservingHeaders(task: task, newRequest: request, extraHeaders: extraHeaders)
+        diskRepresentation?.applyConditions(to: &next)
+        completionHandler(next)
     }
 
     func urlSession(
@@ -6951,6 +6967,7 @@ enum AVIOReaderError: Error, Equatable, CustomStringConvertible, LocalizedError 
     /// streaming buffer's hard cap, so the source was ended to keep memory bounded. The read that
     /// follows fails with EIO, and `AVIOReader.lastReadFailure` says why.
     case originIgnoresFlowControl
+    case sourceRepresentationChanged
 
     var description: String {
         switch self {
@@ -6968,6 +6985,8 @@ enum AVIOReaderError: Error, Equatable, CustomStringConvertible, LocalizedError 
             return "The origin ignores HTTP Range requests, which a remote disc image needs"
         case .originIgnoresFlowControl:
             return "The origin kept sending after the reader paused it, past the streaming buffer's bound"
+        case .sourceRepresentationChanged:
+            return "The media source could not be revalidated. Open playback again to request a fresh source."
         }
     }
 

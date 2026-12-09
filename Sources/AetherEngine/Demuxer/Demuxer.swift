@@ -1296,9 +1296,12 @@ public final class Demuxer: @unchecked Sendable {
         av_dict_free(&opts)
         guard ret == 0 else {
             formatContext = nil
-            openTransportFailureCode = (avioProvider as? AVIOReader)?.lastTransportFailureCode
+            let reader = avioProvider as? AVIOReader
+            let needsReload = reader?.sourceRepresentationNeedsReload == true
+            openTransportFailureCode = reader?.lastTransportFailureCode
             avioProvider?.close()
             avioProvider = nil
+            if needsReload { throw AVIOReaderError.sourceRepresentationChanged }
             throw DemuxerError.openFailed(code: ret)
         }
         formatContext = ctxPtr  // avformat_open_input may reallocate
@@ -1312,11 +1315,14 @@ public final class Demuxer: @unchecked Sendable {
                 avformat_close_input(&closingCtx)
             }
             formatContext = nil
-            openTransportFailureCode = (avioProvider as? AVIOReader)?.lastTransportFailureCode
+            let reader = avioProvider as? AVIOReader
+            let needsReload = reader?.sourceRepresentationNeedsReload == true
+            openTransportFailureCode = reader?.lastTransportFailureCode
             avioProvider?.close()
             avioProvider = nil
             releaseOwnedSourceReader()
             onResourceTeardownForTesting?(Thread.isMainThread)
+            if needsReload { throw AVIOReaderError.sourceRepresentationChanged }
             throw error
         }
         accessLock.lock()
@@ -3318,6 +3324,9 @@ public final class Demuxer: @unchecked Sendable {
         }
         if ret < 0 {
             trackedPacketFree(&packet)
+            if !isCloseRequested, (avioProvider as? AVIOReader)?.sourceRepresentationNeedsReload == true {
+                throw AVIOReaderError.sourceRepresentationChanged
+            }
             guard let code = Self.readFailureCode(ret, closeRequested: isCloseRequested) else { return nil }
             throw DemuxerError.readFailed(code: code)
         }

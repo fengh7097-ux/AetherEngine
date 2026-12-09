@@ -27,6 +27,8 @@ final class RangeFilesOrigin: @unchecked Sendable {
     private var _stopped = false
     private var _ignoresRange = false
     private var _stalled: Set<String> = []
+    private var oneShotStalls: Set<String> = []
+    private var nextStatuses: [String: [Int]] = [:]
 
     init?() {
         guard let listener = LoopbackListener(backlog: 32) else { return nil }
@@ -50,6 +52,14 @@ final class RangeFilesOrigin: @unchecked Sendable {
     /// Requests to these paths are read and never answered, until `stop()`.
     func stall(_ path: String) {
         lock.withLock { _ = _stalled.insert(path) }
+    }
+
+    func stallNext(_ path: String) {
+        lock.withLock { _ = oneShotStalls.insert(path) }
+    }
+
+    func replyNext(_ path: String, statuses: [Int]) {
+        lock.withLock { nextStatuses[path] = statuses }
     }
 
     var requests: [Request] { lock.withLock { _requests } }
@@ -104,9 +114,15 @@ final class RangeFilesOrigin: @unchecked Sendable {
             headers[line[..<colon].lowercased()] =
                 line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
         }
-        let (file, ignoresRange, stalled) = lock.withLock { () -> (File?, Bool, Bool) in
+        let (file, ignoresRange, stalled, status) = lock.withLock { () -> (File?, Bool, Bool, Int?) in
             _requests.append(Request(path: path, range: headers["range"], headers: headers))
-            return (_files[path], _ignoresRange, _stalled.contains(path))
+            let oneShotStall = oneShotStalls.remove(path) != nil
+            let status = nextStatuses[path]?.isEmpty == false ? nextStatuses[path]?.removeFirst() : nil
+            return (_files[path], _ignoresRange, _stalled.contains(path) || oneShotStall, status)
+        }
+        if let status {
+            send(fd, Data("HTTP/1.1 \(status) Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            return
         }
         if stalled {
             while recv(fd, &chunk, chunk.count, 0) > 0 {}
