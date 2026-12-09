@@ -9,6 +9,7 @@ final class RangeFilesOrigin: @unchecked Sendable {
     struct File: Sendable {
         var data: Data
         var contentType: String
+        var etag: String?
     }
 
     struct Request: Sendable {
@@ -36,8 +37,9 @@ final class RangeFilesOrigin: @unchecked Sendable {
 
     var baseURL: String { "http://127.0.0.1:\(port)" }
 
-    func serve(_ path: String, _ data: Data, contentType: String = "application/octet-stream") {
-        lock.withLock { _files[path] = File(data: data, contentType: contentType) }
+    func serve(_ path: String, _ data: Data, contentType: String = "application/octet-stream",
+               etag: String? = nil) {
+        lock.withLock { _files[path] = File(data: data, contentType: contentType, etag: etag) }
     }
 
     var ignoresRange: Bool {
@@ -114,6 +116,10 @@ final class RangeFilesOrigin: @unchecked Sendable {
             send(fd, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
             return
         }
+        if let match = headers["if-match"], let tag = file.etag, match != tag {
+            send(fd, Data("HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            return
+        }
         let size = file.data.count
         var start = 0
         var end = size - 1
@@ -135,6 +141,7 @@ final class RangeFilesOrigin: @unchecked Sendable {
         var head = partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
         head += "Content-Type: \(file.contentType)\r\nContent-Length: \(body.count)\r\n"
         if partial { head += "Content-Range: bytes \(start)-\(end)/\(size)\r\n" }
+        if let tag = file.etag { head += "ETag: \(tag)\r\n" }
         head += "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n"
         send(fd, Data(head.utf8) + (method == "HEAD" ? Data() : body))
     }

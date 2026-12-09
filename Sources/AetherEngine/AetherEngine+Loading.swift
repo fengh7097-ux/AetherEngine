@@ -39,6 +39,7 @@ extension AetherEngine {
             .withUntaggedVideoColor(options.untaggedVideoColor)
             .withDiagnosticContext(options.sourceDiagnosticsContext)
             .withRequestHeaders(sessionRequestHeaders)
+            .withSourceDiskReadAhead(options.sourceDiskReadAheadBytes)
             .withLiveReopenURL(options.isLive && !isCustomSource ? liveReopenURL : nil)
     }
 

@@ -886,6 +886,20 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// move, and every other piece of this reader (window, frontier, reconnect ladder,
     /// diagnostics) is written against the transfer rather than against a URLSession task.
     private var activeTransfer: (any PersistentTransfer)?
+    // The opening response and the disk-reader handover are checked under winCond.
+    private let sourceDiskReadAheadBytes: Int?
+    private var openingDiskRepresentation: SourceDiskReadAhead.Representation?
+    private var sourceDiskRepresentation: SourceDiskReadAhead.Representation?
+    private var cachedSourceRejected = false
+    private var sourceDiskReadAhead: SourceDiskReadAhead?
+
+    var sourceDiskReadAheadStatus: SourceDiskReadAheadStatus? {
+        guard sourceDiskReadAheadBytes != nil, !isClosed else { return nil }
+        winCond.lock()
+        let cache = sourceDiskReadAhead
+        winCond.unlock()
+        return cache?.status
+    }
 
     /// #174: winCond-guarded snapshots, internal so the task-level backpressure is
     /// unit-tested against a loopback origin without private state access.
@@ -1372,7 +1386,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// connection (the path taken when the detour is ineligible anyway) costs the re-anchor and
     /// keeps the reader to one request, where queueing the detour behind a slot the pump holds
     /// would just spend its whole budget waiting.
-    private var detourEligible: Bool { !isLive && fileSize > 0 && !originRequiresSerialRequests }
+    private var detourEligible: Bool {
+        // After a disk-cache fallback all remaining fetches must retain the pinned representation.
+        !isLive && fileSize > 0 && sourceDiskRepresentation == nil && !originRequiresSerialRequests
+    }
 
     /// Timestamp of the last unplanned reconnect (drop/stall, not a seek).
     /// Producer correlates with a backward source-PTS reset to detect Jellyfin
@@ -1446,10 +1463,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// AE#927: grows a controlled probe's sequential ranges. Demux thread only, like `position`.
     private var probeRangeGrowth: ProbeRangeGrowth?
 
-    init(url: URL, extraHeaders: [String: String] = [:], label: String = "source", chunkSize: Int = 4 * 1024 * 1024, prefetchEnabled: Bool = true, isLive: Bool = false, chunkRequestTimeout: TimeInterval = 35, chunkMaxRetries: Int = 3, boundedInitialFetch: Int64? = nil, sequentialOnly: Bool = false, connStallTimeout: TimeInterval = AVIOReader.connStallTimeoutDefault, trickleFloorBytes: Int64? = nil, windowHighWater: Int? = nil, streamHighWater: Int? = nil, detourIdleSeconds: TimeInterval? = nil, detourFetchBudget: TimeInterval? = nil, heldConnection: Bool = false, probeControl: ProbeControl? = nil, probeRequestSession: URLSession? = nil, probeRangeCeiling: Int? = nil, sourceOpenPolicy: SourceOpenPolicy = .init(), requestHeaderStore: RequestHeaderStore? = nil, backoffScale: Double = 1, pinIdleSeconds: TimeInterval = AVIOReader.pinIdleRepinSecondsDefault, liveRefusalRetryBudget: TimeInterval = AVIOReader.liveRefusalRetryBudget, persistentRequestSession: URLSession? = nil, diagnosticContext: SourceNetworkDiagnostics.Context? = SourceNetworkDiagnostics.context, routesDiscMediaType: Bool = false, liveReopenURL: (@Sendable (URL) -> URL?)? = nil) {
+    init(url: URL, extraHeaders: [String: String] = [:], label: String = "source", chunkSize: Int = 4 * 1024 * 1024, prefetchEnabled: Bool = true, isLive: Bool = false, chunkRequestTimeout: TimeInterval = 35, chunkMaxRetries: Int = 3, boundedInitialFetch: Int64? = nil, sequentialOnly: Bool = false, connStallTimeout: TimeInterval = AVIOReader.connStallTimeoutDefault, trickleFloorBytes: Int64? = nil, windowHighWater: Int? = nil, streamHighWater: Int? = nil, detourIdleSeconds: TimeInterval? = nil, detourFetchBudget: TimeInterval? = nil, heldConnection: Bool = false, probeControl: ProbeControl? = nil, probeRequestSession: URLSession? = nil, probeRangeCeiling: Int? = nil, sourceOpenPolicy: SourceOpenPolicy = .init(), requestHeaderStore: RequestHeaderStore? = nil, backoffScale: Double = 1, pinIdleSeconds: TimeInterval = AVIOReader.pinIdleRepinSecondsDefault, liveRefusalRetryBudget: TimeInterval = AVIOReader.liveRefusalRetryBudget, persistentRequestSession: URLSession? = nil, diagnosticContext: SourceNetworkDiagnostics.Context? = SourceNetworkDiagnostics.context, routesDiscMediaType: Bool = false, liveReopenURL: (@Sendable (URL) -> URL?)? = nil, sourceDiskReadAheadBytes: Int? = nil) {
         self.diagnosticContext = diagnosticContext
         self.routesDiscMediaType = routesDiscMediaType
         self.sourceOpenPolicy = sourceOpenPolicy
+        self.sourceDiskReadAheadBytes = sourceDiskReadAheadBytes.map { max(0, $0) }.flatMap { $0 > 0 ? $0 : nil }
         self.persistentRequestSession = persistentRequestSession
         self.probeControl = probeControl
         self.probeRequestSession = probeControl == nil ? nil : probeRequestSession
@@ -1882,6 +1900,64 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         if !isLive, isStreaming, let ctx = context {
             ctx.pointee.seekable = 0
         }
+        startSourceDiskReadAheadIfPossible()
+    }
+
+    private func startSourceDiskReadAheadIfPossible() {
+        guard let requested = sourceDiskReadAheadBytes, !isLive, prefetchEnabled, !sequentialOnly,
+              !heldConnectionEnabled, probeControl == nil else { return }
+        winCond.lock()
+        let identity = openingDiskRepresentation
+        let canStart = !isClosed && fileSize > 0 && identity?.size == fileSize
+            && adoptedWarmSize == nil && position == 0 && winStart == 0 && !window.isEmpty
+        winCond.unlock()
+        guard canStart, let identity else {
+            EngineLog.emit("[SourceDiskReadAhead] unavailable: the opening HTTP response did not establish a seekable representation with a strong ETag", category: .demux)
+            return
+        }
+
+        guard let cache = SourceDiskReadAhead(
+            representation: identity, requestedBytes: requested, headers: headers(for: identity.url),
+            diagnosticContext: diagnosticContext, onReceive: { [weak self] in self?.addBytesFetched($0) }
+        ) else {
+            EngineLog.emit("[SourceDiskReadAhead] unavailable: temporary disk budget or directory", category: .demux)
+            return
+        }
+
+        winCond.lock()
+        guard !isClosed, !rangeAnswersFabricated, openingDiskRepresentation == identity, winStart == 0 else {
+            winCond.unlock()
+            cache.close()
+            cache.start(offset: 0, seed: Data())
+            return
+        }
+        // Seed a bounded prefix from this exact response, then hand the URL to one download worker.
+        // Unvalidated tail/head spans must not be returned by a later fallback.
+        let count = min(window.count, requested, 256 << 10)
+        let seed = Data(window.prefix(count))
+        let transfer = activeTransfer
+        let tail = tailPrefetchTask
+        connGeneration &+= 1
+        activeTransfer = nil
+        connEnded = true
+        connEndedAtRangeEnd = false
+        connEndedByBackpressure = false
+        tailPrefetchTask = nil
+        tailPrefetchInFlight = false
+        openPhaseActive = false
+        window.removeAll()
+        headSpan = Data()
+        headSpanCheckTail = nil
+        tailSpan = nil
+        sourceDiskRepresentation = identity
+        sourceDiskReadAhead = cache
+        winCond.broadcast()
+        winCond.unlock()
+        transfer?.cancelTransfer()
+        transfer?.releaseOriginTicket()
+        tail?.cancel()
+        cache.start(offset: 0, seed: seed)
+        EngineLog.emit("[SourceDiskReadAhead] admitted a temporary original-byte window (budget \(cache.status?.effectiveBudgetBytes ?? 0) bytes)", category: .demux)
     }
 
     /// Wait for the persistent connection's first window bytes within the open policy. The response
@@ -2426,8 +2502,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         tailPrefetchTask = nil
         tailPrefetchInFlight = false
         openPhaseActive = false
+        let diskReadAhead = sourceDiskReadAhead
+        sourceDiskReadAhead = nil
         winCond.broadcast()
         winCond.unlock()
+        diskReadAhead?.close()
         transfer?.cancelTransfer()
         transfer?.releaseOriginTicket()   // #377: the fresh reader asks for this slot next
         tailTask?.cancel()
@@ -2495,8 +2574,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let tailTask = tailPrefetchTask
         tailPrefetchTask = nil
         tailPrefetchInFlight = false
+        let diskReadAhead = sourceDiskReadAhead
+        sourceDiskReadAhead = nil
         winCond.broadcast()
         winCond.unlock()
+        diskReadAhead?.close()
         tailTask?.cancel()
         // #220: the shared session is never invalidated, so the transfer has to be cancelled
         // explicitly. Invalidating used to be what released this connection.
@@ -2515,12 +2597,52 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // Check usePersistentReader before isStreaming: live feeds without
         // Content-Length must use the reconnect-capable persistent path.
         let n: Int32
-        if usePersistentReader { n = readPersistent(into: buf, size: allowed) }
+        if usePersistentReader {
+            n = readSourceDiskReadAhead(into: buf, size: allowed) ?? readPersistent(into: buf, size: allowed)
+        }
         else if isStreaming { n = readStreaming(into: buf, size: allowed) }
         else { n = readSeekable(into: buf, size: allowed) }
         if n > 0 { applyThrottle(deliveredBytes: Int(n)) }
         readByteBudget.consumed(n)
         return n
+    }
+
+    private func readSourceDiskReadAhead(into buf: UnsafeMutablePointer<UInt8>, size: Int32) -> Int32? {
+        guard sourceDiskReadAheadBytes != nil else { return nil }
+        winCond.lock()
+        let cache = sourceDiskReadAhead
+        let offset = position
+        winCond.unlock()
+        guard let cache else { return nil }
+
+        switch cache.read(into: buf, size: size, offset: offset, interrupted: {
+            self.isClosed || self.readDeadlinePassedOrAborted
+        }) {
+        case .bytes(let bytes):
+            guard bytes > 0 else { return FFmpegErr.eof }
+            winCond.lock()
+            position = offset + Int64(bytes)
+            winCond.unlock()
+            return bytes
+        case .interrupted:
+            if readDeadlinePassedOrAborted { readDeadlineFired = true }
+            return FFmpegErr.eio
+        case .representationChanged:
+            winCond.lock()
+            cachedSourceRejected = true
+            sourceDiskReadAhead = nil
+            winCond.unlock()
+            cache.close()
+            EngineLog.emit("[SourceDiskReadAhead] the source representation changed; a new load is required", category: .demux)
+            return FFmpegErr.eio
+        case .fallback:
+            winCond.lock()
+            sourceDiskReadAhead = nil
+            winCond.unlock()
+            cache.close()
+            EngineLog.emit("[SourceDiskReadAhead] using the ordinary reader with the pinned representation", category: .demux)
+            return nil
+        }
     }
 
     // MARK: - Seekable Read (Range-based)
@@ -2684,7 +2806,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             let lockWaitStart = DispatchTime.now()
             winCond.lock()
             diag.recordLockWait(ms: msSince(lockWaitStart))
-            if rangeAnswersFabricated {
+            if rangeAnswersFabricated || cachedSourceRejected {
                 winCond.unlock()
                 return totalRead > 0 ? Int32(totalRead) : FFmpegErr.eio
             }
@@ -3725,7 +3847,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             self.winCond.lock()
             self.tailPrefetchInFlight = false
             var installed = false
-            if case .span(let start, let data) = outcome, !self.isFullyClosed, self.tailSpan == nil {
+            if case .span(let start, let data) = outcome, !self.isFullyClosed,
+               self.sourceDiskRepresentation == nil, self.tailSpan == nil {
                 self.tailSpan = ResidentSpan(start: start, data: data)
                 installed = true
             }
@@ -4358,6 +4481,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // by an intentional reposition (`seekReconnect`), the two events that genuinely end a
         // faulted lineage.
         let oldTransfer = activeTransfer
+        let diskRepresentation = sourceDiskRepresentation
         activeTransfer = nil
         winCond.broadcast()
         winCond.unlock()
@@ -4371,7 +4495,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
         if isClosed { return }
 
-        var request = URLRequest(engineURL: connectionURL(generation: generation))
+        var request = URLRequest(engineURL: diskRepresentation?.url ?? connectionURL(generation: generation))
         // #93 residual: a bounded open connection asks for a finite range so an origin that dribbles
         // the open-ended `bytes=0-` stream serves it as a fast finite GET. The 206 Content-Range still
         // carries the total size, so fileSize resolution (issue #70) is unaffected.
@@ -4392,6 +4516,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
         request.timeoutInterval = 0  // long-lived; stalls handled by the reader
         applyExtraHeaders(&request)
+        if let identity = diskRepresentation {
+            request.setValue(identity.etag, forHTTPHeaderField: "If-Match")
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
 
         // #377: take the origin slot before the connection goes on the link. The pump is the one
         // path that must never be refused a slot for long: it is the main line, and everything
@@ -4895,6 +5023,20 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // from byte 0 (silent corruption). Reject it. Live is exempt: transcode
         // reconnect legitimately answers 200 with "from now".
         let requestedOffset = (generation == connGeneration) ? connRequestedOffset : 0
+        if sourceDiskReadAheadBytes != nil, !isLive, generation == connGeneration {
+            let representation = SourceDiskReadAhead.Representation(
+                response: http, start: requestedOffset, end: connRangeEnd
+            )
+            if let expected = sourceDiskRepresentation, status == 206 || status == 200 || status == 412,
+               representation != expected {
+                cachedSourceRejected = true
+                winCond.broadcast()
+                winCond.unlock()
+                EngineLog.emit("[SourceDiskReadAhead] fallback response did not match the pinned representation", category: .demux)
+                return false
+            }
+            openingDiskRepresentation = representation
+        }
         // Audit DMX-101: the cold open asked for a bounded range at byte 0. A 200 whose body is not
         // that range is an origin that cannot address bytes, and this connection is abandoned at the
         // head: nothing below may adopt its Content-Length as a size the persistent reader could
@@ -5136,8 +5278,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // Coalesces the matroska seek-storm on open into minimal reconnects.
             winCond.lock()
             position = newPosition
+            let cache = sourceDiskReadAhead
             winCond.broadcast()
             winCond.unlock()
+            cache?.move(to: newPosition)
         } else if !isStreaming {
             position = newPosition
             bufferLock.lock()

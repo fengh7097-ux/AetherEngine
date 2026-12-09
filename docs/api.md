@@ -2736,6 +2736,26 @@ A failed analysis adds `; find_stream_info failed (<code>)` after those fields. 
 - `pictureInPictureActive` must be set before the PiP transition starts and cleared when it ends (also on a failed start). Otherwise an inline layer that is rightly unready could be treated as missing video.
 - `EngineLog` reports readiness, buffer, PiP/foreground eligibility, and repair and resumption, separately from the optional decoded-output samples.
 
+### Original HTTP disk read-ahead
+
+Set `LoadOptions.sourceDiskReadAheadBytes` to opt in for seekable HTTP files. A positive
+request is capped at 5,000,000,000 bytes, including any write in progress. The temporary
+volume and concurrent session claims can reduce the effective budget. The playback HTTP
+reader needs a well-formed 206 response with a strong ETag. Sources that do not establish
+that representation retain ordinary playback. A changed representation requires a fresh
+load, and cached bytes are discarded when the session ends.
+
+This download window can grow while playback is paused. It reads the first verified block
+without waiting to fill the window. A cold seek prioritizes the new offset. Software
+playback retains a small in-memory packet queue while the original bytes are cached on
+disk. Native loopback playback still keeps its working fMP4 segment cache.
+
+`AetherEngine.sourceDiskReadAheadStatus` returns a `SourceDiskReadAheadStatus` snapshot
+for the active reader, or nil when the disk window is unavailable. `residentBytes` counts
+committed original bytes, `effectiveBudgetBytes` shows the disk ceiling, and `aheadBytes`
+counts continuous bytes resident from the source reader's current position. None measures
+the duration of decoded or independently playable audio and video.
+
 ### Session cache budget and status
 
 **The budget.** `LoadOptions.sessionCacheByteBudget` is an optional byte request for the temporary VOD cache.
@@ -2904,6 +2924,7 @@ A "tuning field" is one that `reloadAtCurrentPosition(applying:)` can correct on
 | --- | --- | --- |
 | `forwardBufferSegments` | nil (10, about 40 s) | How far the producer may run ahead, and how much the cache keeps resident. Clamped to 4...2700. Ignored on `nativeRemoteHLS`. See note 1. |
 | `sessionCacheByteBudget` | nil | Optional byte request for the temporary VOD cache. See [Session cache budget and status](#session-cache-budget-and-status). |
+| `sourceDiskReadAheadBytes` | nil | Temporary original-byte HTTP download window for seekable VOD. See [Original HTTP disk read-ahead](#original-http-disk-read-ahead). |
 | `sessionCacheHardLimitBytes` | nil | Opt-in per-session disk cap for resident plus staging bytes on VOD loopback. See [Whole-session segment storage admission](#whole-session-segment-storage-admission). |
 | `sessionCacheFreeReserveBytes` | 0 | Opt-in free-volume reserve checked before segment writes; independent of the hard cap and also available to live sessions. See [Whole-session segment storage admission](#whole-session-segment-storage-admission). |
 | `retainsSessionCacheAfterStop` | false | Keep the segment cache after `stop()` and reuse it when the same source loads again, so a Resume serves from disk what the last session fetched. One kept session per process. See [Keeping the segment cache across a stop](#keeping-the-segment-cache-across-a-stop). |

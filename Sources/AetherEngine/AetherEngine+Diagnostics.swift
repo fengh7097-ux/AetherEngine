@@ -582,6 +582,13 @@ extension AetherEngine {
         softwareHost?.ioWindowDiagnostics ?? nativeVideoSession?.demuxer?.ioWindowDiagnostics
     }
 
+    /// Temporary original-byte HTTP cache for the active playback reader, if admitted.
+    /// This is a lock-only snapshot and is independent of the demuxed playback lead.
+    public var sourceDiskReadAheadStatus: SourceDiskReadAheadStatus? {
+        softwareHost?.sourceDiskReadAheadStatus
+            ?? nativeVideoSession?.sourceDiskReadAheadStatus
+    }
+
     /// Compressed resident bytes: software packet spool or native loopback segment cache.
     var cachedBytes: Int64? {
         if let bytes = softwareHost?.cachedVODBytes { return bytes }

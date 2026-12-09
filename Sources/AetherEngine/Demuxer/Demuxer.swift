@@ -148,6 +148,14 @@ struct DemuxerOpenProfile: Sendable {
         return copy
     }
 
+    var sourceDiskReadAheadBytes: Int? = nil
+
+    func withSourceDiskReadAhead(_ bytes: Int?) -> DemuxerOpenProfile {
+        var copy = self
+        copy.sourceDiskReadAheadBytes = bytes
+        return copy
+    }
+
     func withRequestHeaders(_ store: RequestHeaderStore?) -> DemuxerOpenProfile {
         var copy = self
         copy.requestHeaders = store
@@ -522,6 +530,10 @@ public final class Demuxer: @unchecked Sendable {
 
     // Memory probe: compare against RSS growth; 0 for file:// sources.
     var avioBytesFetched: Int64 { avioProvider?.cumulativeBytesFetched ?? 0 }
+
+    var sourceDiskReadAheadStatus: SourceDiskReadAheadStatus? {
+        (avioProvider as? AVIOReader)?.sourceDiskReadAheadStatus
+    }
 
     // Forward-only custom sources report false.
     var isSourceSeekable: Bool { avioProvider?.isSeekable ?? true }
@@ -1084,7 +1096,8 @@ public final class Demuxer: @unchecked Sendable {
             requestHeaderStore: openProfile.requestHeaders,
             diagnosticContext: openProfile.diagnosticContext,
             routesDiscMediaType: routesDiscMediaType,
-            liveReopenURL: isLive ? openProfile.liveReopenURL : nil
+            liveReopenURL: isLive ? openProfile.liveReopenURL : nil,
+            sourceDiskReadAheadBytes: openProfile.sourceDiskReadAheadBytes
         )
         reader.onNetworkPhaseChanged = onNetworkPhaseChanged
         reader.playIntentProvider = playIntentProvider

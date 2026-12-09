@@ -108,13 +108,19 @@ final class SoftwarePlaybackHost {
     nonisolated static func makePacketStore(
         storage: SoftwarePacketCacheStorage, forwardSegments: Int?,
         requestedBytes: Int? = nil, directory: URL = FileManager.default.temporaryDirectory,
-        claims: RetentionClaims = .shared
+        claims: RetentionClaims = .shared, hasSourceDiskWindow: Bool = false
     ) throws -> (any SoftwarePacketStore, Int, RetentionClaims.Claim?)? {
         let memoryBudget: (forwardBytes: Int, historyBytes: Int)?
-        switch storage {
-        case .automatic: memoryBudget = memoryPacketStoreBudget
-        case .disk: memoryBudget = nil
-        case .memory: memoryBudget = memoryPacketStoreBounds
+        if hasSourceDiskWindow {
+            // The source window retains the long read-ahead. Keep only the demuxer's
+            // working packet queue and a small history in RAM on this route.
+            memoryBudget = (32 << 20, 8 << 20)
+        } else {
+            switch storage {
+            case .automatic: memoryBudget = memoryPacketStoreBudget
+            case .disk: memoryBudget = nil
+            case .memory: memoryBudget = memoryPacketStoreBounds
+            }
         }
         let segments = HLSVideoEngine.clampedForwardWindow(forwardSegments)
         let fifo: any SoftwarePacketStore
@@ -169,6 +175,10 @@ final class SoftwarePlaybackHost {
 
     /// #240: lifetime bytes this pump pulled from the source, so the memprobe can put it next to the
     /// subtitle side reader's own total and say which one took the link.
+    var sourceDiskReadAheadStatus: SourceDiskReadAheadStatus? {
+        demuxer?.sourceDiskReadAheadStatus
+    }
+
     var demuxerBytesFetched: Int64? {
         demuxer?.avioBytesFetched
     }
@@ -1980,11 +1990,13 @@ final class SoftwarePlaybackHost {
             // The load waits for this, so it runs at the load's priority. At `.utility` it sat on the
             // utility GCD queue, where the await's priority escalation never reaches a job that
             // BlockingWork already enqueued: on a saturated CPU this step took 11.7 s of an 11.7 s load.
+            let hasSourceDiskWindow = dem.sourceDiskReadAheadStatus != nil
             let cacheResult = await BlockingWork.detached(priority: .userInitiated) { () throws -> (SoftwarePacketReadAhead, RetentionClaims.Claim?)? in
                 let segments = HLSVideoEngine.clampedForwardWindow(forwardBufferSegments)
                 guard let (fifo, bytes, claim) = try Self.makePacketStore(
                     storage: packetCacheStorage, forwardSegments: segments,
-                    requestedBytes: sessionCacheByteBudget) else { return nil }
+                    requestedBytes: sessionCacheByteBudget, hasSourceDiskWindow: hasSourceDiskWindow)
+                else { return nil }
                 let readAhead = SoftwarePacketReadAhead(
                     video: video, audio: audio, byteBudget: bytes,
                     forwardSeconds: Double(segments) * 4,
