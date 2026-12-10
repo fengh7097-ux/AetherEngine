@@ -150,11 +150,15 @@ struct DemuxerOpenProfile: Sendable {
 
     var sourceDiskReadAheadBytes: Int? = nil
     var sourceDiskReadAheadRetentionID: String? = nil
+    var adaptsSourceDiskReadAheadTransport = false
 
-    func withSourceDiskReadAhead(_ bytes: Int?, retentionID: String? = nil) -> DemuxerOpenProfile {
+    func withSourceDiskReadAhead(
+        _ bytes: Int?, retentionID: String? = nil, adaptiveTransport: Bool = false
+    ) -> DemuxerOpenProfile {
         var copy = self
         copy.sourceDiskReadAheadBytes = bytes
         copy.sourceDiskReadAheadRetentionID = retentionID
+        copy.adaptsSourceDiskReadAheadTransport = adaptiveTransport
         return copy
     }
 
@@ -1100,7 +1104,8 @@ public final class Demuxer: @unchecked Sendable {
             routesDiscMediaType: routesDiscMediaType,
             liveReopenURL: isLive ? openProfile.liveReopenURL : nil,
             sourceDiskReadAheadBytes: openProfile.sourceDiskReadAheadBytes,
-            sourceDiskReadAheadRetentionID: openProfile.sourceDiskReadAheadRetentionID
+            sourceDiskReadAheadRetentionID: openProfile.sourceDiskReadAheadRetentionID,
+            adaptsSourceDiskReadAheadTransport: openProfile.adaptsSourceDiskReadAheadTransport
         )
         reader.onNetworkPhaseChanged = onNetworkPhaseChanged
         reader.playIntentProvider = playIntentProvider

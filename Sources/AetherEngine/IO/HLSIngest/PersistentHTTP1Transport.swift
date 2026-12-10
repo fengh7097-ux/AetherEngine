@@ -39,15 +39,18 @@ final class PersistentHTTP1Transport: @unchecked Sendable {
 
     let label: String
     private let readTimeout: TimeInterval
+    private let pinnedRange: Bool
     private let lock = NSLock()
     private var idle: [Origin: PersistentHTTP1Connection] = [:]
     private var claims: [Origin: Claim] = [:]
     private var closed = false
     private var nextConnectionID = 0
 
-    init(label: String, readTimeout: TimeInterval = PersistentHTTP1Connection.defaultReadTimeout) {
+    init(label: String, readTimeout: TimeInterval = PersistentHTTP1Connection.defaultReadTimeout,
+         pinnedRange: Bool = false) {
         self.label = label
         self.readTimeout = readTimeout
+        self.pinnedRange = pinnedRange
     }
 
     /// GET `url` with `headers`, redirects followed under the #126 header policy, the whole body
@@ -110,6 +113,12 @@ final class PersistentHTTP1Transport: @unchecked Sendable {
                 throw PersistentHTTP1Connection.ConnectionError.malformed("status \(head.status)")
             }
             if !success || location != nil {
+                if pinnedRange {
+                    // The caller holds a validator for this exact URL and expects its response status.
+                    release(connection, refusal: "status \(head.status)")
+                    trace.record(.completed, originalURL: url, url: target, status: head.status)
+                    return Body(finished: response)
+                }
                 let refusal: String?
                 do {
                     refusal = try await connection.discardBody(head)
@@ -426,6 +435,11 @@ final class PersistentHTTP1Transport: @unchecked Sendable {
         /// next request by its deadline and loses the connection anyway. Idempotent.
         func abandon() {
             guard let connection else { return }
+            if transport?.pinnedRange == true {
+                // The Range scheduler owns the slot until this connection stops reading.
+                finish(refusal: "abandoned range")
+                return
+            }
             let decision = lock.withLock { () -> (inFlight: Bool, drainable: Bool)? in
                 guard !released, !abandoned else { return nil }
                 abandoned = true

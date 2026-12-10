@@ -8,6 +8,7 @@ public final class SourceDiskReadAheadDiagnostics: @unchecked Sendable {
     private var history: [String] = []
     private var latestState: String?
     private var latestReason: String?
+    private var latestTransport: String?
 
     public init() {}
 
@@ -15,7 +16,14 @@ public final class SourceDiskReadAheadDiagnostics: @unchecked Sendable {
     public func report() -> String {
         lock.withLock {
             let exportTime = "range_export t_ms=\(Self.elapsedMilliseconds(since: start))"
-            return ([exportTime, latestState ?? "range_scheduler state=opening"] + history).joined(separator: "\n")
+            return ([exportTime, latestState ?? "range_scheduler state=opening"]
+                + [latestTransport].compactMap { $0 } + history).joined(separator: "\n")
+        }
+    }
+
+    func recordTransportDecision(_ evidence: String) {
+        lock.withLock {
+            latestTransport = "t_ms=\(Self.elapsedMilliseconds(since: start)) range_transport_decision \(evidence)"
         }
     }
 

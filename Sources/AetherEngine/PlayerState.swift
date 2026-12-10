@@ -1269,6 +1269,9 @@ public struct LoadOptions: Sendable, Equatable {
     /// An opaque account-and-file identity permits one stopped HTTP disk window to be
     /// reused for 120 seconds after a fresh representation check. Never pass credentials.
     public var sourceDiskReadAheadRetentionID: String? = nil
+    /// Compare a pinned HTTP/1.1 connection per Range slot when a direct HTTP/2 download is slow.
+    /// Enable only for trusted original-file sources. The cache and origin request budget are shared.
+    public var adaptsSourceDiskReadAheadTransport = false
     /// Opt-in hard total for resident AND in-flight fMP4 bytes. Unlike retention, this is not raised to the old hard window.
     public var sessionCacheHardLimitBytes: Int? = nil
     /// Free volume headroom preserved before every admitted disk write.

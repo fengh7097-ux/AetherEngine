@@ -117,6 +117,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
     private struct TransferEnd: Sendable {
         let chunk: Chunk?
         let failure: TransferFailure?
+        let directHTTP2: Bool
     }
 
     private enum FetchResult: Sendable {
@@ -138,10 +139,41 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         let range: Range<Int64>
         let overlap: Int
         let resolveAgain: Bool
-        var task: URLSessionDataTask?
+        var transfer: Transfer?
+        var measuredWithFullSlots = false
         var superseded = false
         var lastPayload: DispatchTime?
         var stagedBytes: Int64 = 0
+    }
+
+    private enum Transfer {
+        case urlSession(URLSessionDataTask)
+        case http1(lane: Int, task: Task<Void, Never>)
+
+        var route: SourceDiskRangeTransportPolicy.Route {
+            switch self {
+            case .urlSession: .urlSession
+            case .http1: .http1
+            }
+        }
+
+        var http1Lane: Int? {
+            if case .http1(let lane, _) = self { return lane }
+            return nil
+        }
+
+        func cancel() {
+            switch self {
+            case .urlSession(let task): task.cancel()
+            case .http1(_, let task): task.cancel()
+            }
+        }
+
+        func prioritize() {
+            if case .urlSession(let task) = self, task.priority < URLSessionTask.highPriority {
+                task.priority = URLSessionTask.highPriority
+            }
+        }
     }
 
     private enum Work {
@@ -268,6 +300,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
     private let diagnosticContext: SourceNetworkDiagnostics.Context?
     private var diagnostics: SourceDiskReadAheadDiagnostics? { diagnosticContext?.diskReadAheadDiagnostics }
     private let onReceive: @Sendable (Int) -> Void
+    private let http1Lanes: [PersistentHTTP1Transport]
     private let condition = NSCondition()
     private let initialBudget: Int64
     private var effectiveBudget: Int64
@@ -288,11 +321,19 @@ final class SourceDiskReadAhead: @unchecked Sendable {
     private var reserved: Int64 = 0
     private var originWait: OriginWait?
     private var retries: [Int64: Retry] = [:]
+    private var transportPolicy: SourceDiskRangeTransportPolicy
 
     init?(representation: Representation, requestedBytes: Int, sourceURL: URL? = nil,
           retentionID: String? = nil, headers: [String: String], requestHeaders: RequestHeaderStore? = nil,
-          diagnosticContext: SourceNetworkDiagnostics.Context?, onReceive: @escaping @Sendable (Int) -> Void) {
+          transportPolicy: SourceDiskRangeTransportPolicy = .init(adaptive: false),
+          diagnosticContext: SourceNetworkDiagnostics.Context?,
+          onReceive: @escaping @Sendable (Int) -> Void) {
         let sourceURL = sourceURL ?? representation.url
+        self.transportPolicy = transportPolicy
+        let mayUseHTTP1 = transportPolicy.measuresTransfers || transportPolicy.route == .http1
+        http1Lanes = mayUseHTTP1 ? (0..<Self.maxConcurrentRequests).map {
+            PersistentHTTP1Transport(label: "disk-range-\($0 + 1)", readTimeout: 15, pinnedRange: true)
+        } : []
         let key = RetentionKey(retentionID, sourceURL: sourceURL, representation: representation)
         retentionKey = key
         let parked = key.flatMap { RetentionSlot.shared.take($0, budget: requestedBytes) }
@@ -385,7 +426,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                 ranges.append(chunk.range)
             }
         }
-        let active = downloads.values.filter { $0.task != nil }
+        let active = downloads.values.filter { $0.transfer != nil }
         let now = DispatchTime.now()
         let receiving = active.filter { $0.lastPayload.map { $0 + .seconds(1) > now } ?? false }
         return SourceDiskReadAheadStatus(
@@ -479,13 +520,11 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             if !allowDemandRetryLocked(at: offset) { return .gapUnavailable }
             let now = DispatchTime.now()
             if let request = downloads.values.first(where: { !$0.superseded && $0.range.contains(offset) }),
-               let task = request.task {
+               let transfer = request.transfer {
                 // Each admitted request has its own resource deadline. A delayed
                 // replacement must get a chance to finish before the reader gives up.
                 admissionDeadline = now + .seconds(Self.resourceTimeout)
-                if task.priority < URLSessionTask.highPriority {
-                    task.priority = URLSessionTask.highPriority
-                }
+                transfer.prioritize()
             }
             if now >= min(admissionDeadline, maximumWait) {
                 return .gapUnavailable
@@ -509,7 +548,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         }
         closed = true
         recordTerminalStateLocked(retained: parked != nil)
-        let tasks = downloads.values.compactMap(\.task)
+        let tasks = downloads.values.compactMap(\.transfer)
         condition.broadcast()
         condition.unlock()
         for task in tasks { task.cancel() }
@@ -534,7 +573,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         cursor + min(effectiveBudget, representation.size - cursor)
     }
 
-    private func moveLocked(to offset: Int64) -> [URLSessionDataTask] {
+    private func moveLocked(to offset: Int64) -> [Transfer] {
         guard !closed, failure == nil, cursor != offset else { return [] }
         cursor = offset
         cursorRevision &+= 1
@@ -543,7 +582,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         retries = retries.filter { $0.value.range.overlaps(window) }
         let hasFrontier = downloads.values.contains { !$0.superseded && $0.range.contains(frontier) }
         urgentRangePending = !hasFrontier && frontier - offset < Self.urgentRangeBytes
-        var obsolete: [URLSessionDataTask] = []
+        var obsolete: [Transfer] = []
         // Leave useful in-window transfers alone while a failed frontier backs off. A real
         // seek to a new hole only needs one available slot and some room for its first range.
         let pending = downloads.filter { !$0.value.superseded }
@@ -559,11 +598,12 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         for (id, download) in pending {
             if !download.range.overlaps(window) || id == preemptID {
                 downloads[id]?.superseded = true
-                if let task = download.task { obsolete.append(task) }
+                if let transfer = download.transfer { obsolete.append(transfer) }
             } else if download.range.contains(frontier) {
-                download.task?.priority = URLSessionTask.highPriority
+                download.transfer?.prioritize()
             }
         }
+        if !obsolete.isEmpty { transportPolicy.resetSamples() }
         if originWait?.reason == .originSlots { originWait = nil }
         condition.broadcast()
         return obsolete
@@ -582,6 +622,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                                  delegateQueue: AVIOReader.makePlaybackDelegateQueue())
         defer {
             session.invalidateAndCancel()
+            for lane in http1Lanes { lane.close() }
             // Reopen can reuse this directory. A superseded task must close and remove
             // its private file before the old worker signals that the lease is idle.
             transfersDone.wait()
@@ -608,8 +649,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         }
     }
 
-    /// The coordinator admits the closest missing range. The serial URLSession delegate
-    /// writes each body incrementally and publishes its verified extent at completion.
+    /// The coordinator admits the closest missing range and publishes only verified extents.
     private func nextWork() -> Work? {
         while true {
             let available = Self.availableBytes(on: directory).map { max(0, $0 - Self.freeReserve) } ?? 0
@@ -779,11 +819,25 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             lease.release()
             return
         }
-        let task = session.dataTask(with: request)
         let startedAt = DispatchTime.now()
         let transfers = transfersDone
+        let previousDecision = transportPolicy.decision
+        let lane: Int?
+        if !download.resolveAgain, transportPolicy.beginHTTP1(at: startedAt.uptimeNanoseconds / 1_000_000) {
+            let occupied = Set(downloads.values.compactMap { $0.transfer?.http1Lane })
+            lane = http1Lanes.indices.first { !occupied.contains($0) }
+        } else {
+            lane = nil
+        }
+        recordTransportDecision(since: previousDecision)
+        let route: SourceDiskRangeTransportPolicy.Route = lane == nil ? .urlSession : .http1
+        let alreadyOnRoute = downloads.values.filter {
+            !$0.superseded && $0.transfer?.route == route && Int64($0.range.count) >= Self.rangeBytes
+        }.count
+        downloads[id]?.measuredWithFullSlots = schedulerLimit == Self.maxConcurrentRequests
+            && alreadyOnRoute == Self.maxConcurrentRequests - 1 && Int64(download.range.count) >= Self.rangeBytes
         transfers.enter()
-        task.delegate = BodyReceiver(representation: representation, range: wireRange, overlap: download.overlap,
+        let receiver = BodyReceiver(representation: representation, range: wireRange, overlap: download.overlap,
                                      file: directory.appendingPathComponent(id.uuidString),
                                      credentialOrigin: sourceURL,
                                      resolverHeaders: download.resolveAgain ? transportHeaders : nil,
@@ -802,17 +856,59 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                 self?.wakeCoordinatorAfterLimitChange()
             }
         }
+        let transfer: Transfer
+        if let lane {
+            let transport = http1Lanes[lane]
+            let requestFields = request.allHTTPHeaderFields ?? [:]
+            let task = Task(priority: .userInitiated) {
+                await Self.receiveHTTP1(transport, url: origin, headers: requestFields, limit: wireRange.count,
+                                        receiver: receiver)
+            }
+            transfer = .http1(lane: lane, task: task)
+        } else {
+            let task = session.dataTask(with: request)
+            task.delegate = receiver
+            transfer = .urlSession(task)
+        }
         if range.contains(frontierLocked()) {
-            task.priority = URLSessionTask.highPriority
+            transfer.prioritize()
             urgentRangePending = false
         }
-        downloads[id]?.task = task
+        downloads[id]?.transfer = transfer
         diagnostics?.record("range_started id=\(id.uuidString.prefix(8))"
             + " range=\(wireRange.lowerBound)..<\(wireRange.upperBound)"
             + " host=\(SourceDiskReadAheadDiagnostics.host(origin))"
-            + " in_flight=\(downloads.values.filter { $0.task != nil }.count)")
-        task.resume()
+            + " in_flight=\(downloads.values.filter { $0.transfer != nil }.count) transport=\(route.rawValue)")
+        if case .urlSession(let task) = transfer { task.resume() }
         condition.unlock()
+    }
+
+    private static func receiveHTTP1(
+        _ transport: PersistentHTTP1Transport, url: URL, headers: [String: String], limit: Int, receiver: BodyReceiver
+    ) async {
+        do {
+            try await withThrowingTaskGroup(of: Void.self) { workers in
+                workers.addTask {
+                    let body = try await transport.open(url, headers: headers, limit: limit, role: .chunkFetch)
+                    defer { body.abandon() }
+                    receiver.recordHTTP1Transport(at: body.response.url)
+                    guard receiver.begin(response: body.response) else { return }
+                    while let piece = try await body.next() {
+                        guard receiver.receive(piece) else { return }
+                    }
+                }
+                workers.addTask {
+                    try await Task.sleep(for: .seconds(Self.resourceTimeout))
+                    throw URLError(.timedOut)
+                }
+                defer { workers.cancelAll() }
+                _ = try await workers.next()
+            }
+            try Task.checkCancellation()
+            receiver.finish(error: nil, requestURL: url)
+        } catch {
+            receiver.finish(error: Task.isCancelled ? URLError(.cancelled) : error, requestURL: url)
+        }
     }
 
     private func deferAdmission(_ id: UUID, reason: WaitReason, wait: TimeInterval) {
@@ -851,6 +947,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         var message: String?
         var credentialRefusal: Int?
         var discard: Chunk?
+        let previousDecision = transportPolicy.decision
         if case .finished(let end) = result { discard = end.chunk }
         defer {
             if let discard {
@@ -860,6 +957,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                 if !removed, !closed, failure == nil { failure = .fallback }
             }
             if originWait?.reason == .originSlots { originWait = nil }
+            recordTransportDecision(since: previousDecision)
             releaseReservationLocked(id)
             condition.unlock()
             if let credentialRefusal, let headerRevision {
@@ -868,6 +966,8 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             if let message { EngineLog.emit(message, category: .demux) }
         }
         guard !closed, failure == nil, let download = downloads[id], !download.superseded else { return false }
+        transportPolicy.expireTrial(at: DispatchTime.now().uptimeNanoseconds / 1_000_000)
+        let usingHTTP1 = download.transfer?.route == .http1
         switch result {
         case .finished(let end):
             if let failure = end.failure, failure.sourceRefusedCredentials {
@@ -878,6 +978,8 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                 discard = nil
             }
             if let failure = end.failure {
+                if usingHTTP1 { transportPolicy.failHTTP1() }
+                else { transportPolicy.resetSamples() }
                 hasFastBulkRange = false
                 // The discarded part behind a new seek does not own this retry.
                 let start = max(cursor, end.chunk?.range.upperBound ?? download.range.lowerBound)
@@ -889,23 +991,47 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             if Int64(download.range.count) >= Self.rangeBytes {
                 let elapsed = SourceDiskReadAheadDiagnostics.elapsedMilliseconds(since: startedAt)
                 hasFastBulkRange = Int64(download.range.count) * 1_000 >= elapsed * (2 << 20)
+                if transportPolicy.measuresTransfers, download.measuredWithFullSlots, usingHTTP1 || end.directHTTP2 {
+                    transportPolicy.completed(
+                        route: usingHTTP1 ? .http1 : .urlSession, bytes: Int64(download.range.count),
+                        milliseconds: elapsed, canTryHTTP1: retries.isEmpty && schedulerLimit == Self.maxConcurrentRequests
+                            && frontierLocked() - cursor >= 2 * Self.rangeBytes
+                            && windowEndLocked() - frontierLocked() >= 4 * Self.rangeBytes
+                    )
+                }
             }
             return true
         case .representationChanged:
-            failure = .representationChanged
+            if usingHTTP1 {
+                // Verify an incompatible alternate response on the original path before
+                // invalidating the representation already admitted by URLSession.
+                transportPolicy.failHTTP1()
+            } else {
+                failure = .representationChanged
+            }
         case .diskFailed:
             failure = .fallback
         }
         return false
     }
 
+    private func recordTransportDecision(since previous: SourceDiskRangeTransportPolicy.Decision?) {
+        guard let decision = transportPolicy.decision, decision != previous else { return }
+        diagnostics?.recordTransportDecision(
+            "route=\(transportPolicy.route.rawValue) reason=\(decision.reason.rawValue)"
+                + " urlsession_bytes_per_s=\(decision.nativeBytesPerSecond.map(String.init) ?? "unknown")"
+                + " http1_bytes_per_s=\(decision.http1BytesPerSecond.map(String.init) ?? "unknown")"
+        )
+    }
+
     private func recordWaitLocked(_ reason: WaitReason, until: Date? = nil) {
         guard let diagnostics else { return }
         let remaining = until.map { Int(max(0, $0.timeIntervalSinceNow) * 1_000) }
         diagnostics.recordState(reason.rawValue,
-                                detail: "in_flight=\(downloads.values.filter { $0.task != nil }.count)"
+                                detail: "in_flight=\(downloads.values.filter { $0.transfer != nil }.count)"
                                     + " request_limit=\(schedulerLimit) contiguous_ahead_bytes=\(frontierLocked() - cursor)"
                                     + " resident_bytes=\(resident) reserved_bytes=\(reserved)"
+                                    + " transport=\(transportPolicy.route.rawValue)"
                                     + " retry_in_ms=\(remaining.map(String.init) ?? "unknown")")
     }
 
@@ -1084,6 +1210,8 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         private var diskFailed = false
         private var receivedBytes = 0
         private var wireBytes = 0
+        private var writeNanoseconds: UInt64 = 0
+        private var directHTTP2 = false
         private var leadingOverlap: [UInt8] = []
         private var trailingBytes: [UInt8] = []
 
@@ -1126,6 +1254,10 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
             trace.response(task: dataTask, response: response)
+            completionHandler(begin(response: response) ? .allow : .cancel)
+        }
+
+        func begin(response: URLResponse) -> Bool {
             if let http = response as? HTTPURLResponse {
                 headersAt = .now()
                 responseHost = SourceDiskReadAheadDiagnostics.host(http.url)
@@ -1155,30 +1287,40 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                 if fd >= 0 { handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true) }
                 else { diskFailed = true }
             }
-            completionHandler(admitted && !diskFailed ? .allow : .cancel)
+            return admitted && !diskFailed
+        }
+
+        func recordHTTP1Transport(at url: URL?) {
+            diagnostics?.record("range_transport \(rangeLabel)"
+                + " host=\(SourceDiskReadAheadDiagnostics.host(url)) protocol=http/1.1 proxy=false")
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            if !receive(data) { dataTask.cancel() }
+        }
+
+        func receive(_ data: Data) -> Bool {
             let arrival = DispatchTime.now()
             if payloadAt == nil, !data.isEmpty { payloadAt = arrival }
             wireBytes += data.count
             defer { onReceive(data.count, Int64(max(0, receivedBytes - overlap)), arrival) }
             guard admitted, !diskFailed, let handle, data.count <= range.count - receivedBytes else {
                 admitted = false
-                dataTask.cancel()
-                return
+                return false
             }
             let skip = min(overlap - leadingOverlap.count, data.count)
             leadingOverlap.append(contentsOf: data.prefix(skip))
             let payload = data.dropFirst(skip)
             do {
-                // URLSession owns the callback-sized Data. Keep only the join witnesses
-                // after this write, even when the request spans many megabytes.
-                if !payload.isEmpty { try handle.write(contentsOf: payload) }
+                // Keep only the join witnesses after each write.
+                if !payload.isEmpty {
+                    let started = DispatchTime.now().uptimeNanoseconds
+                    try handle.write(contentsOf: payload)
+                    writeNanoseconds += DispatchTime.now().uptimeNanoseconds - started
+                }
             } catch {
                 diskFailed = true
-                dataTask.cancel()
-                return
+                return false
             }
             receivedBytes += data.count
             let witnessSize = SourceDiskReadAhead.overlapBytes
@@ -1188,10 +1330,15 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                 trailingBytes.append(contentsOf: payload)
                 if trailingBytes.count > witnessSize { trailingBytes.removeFirst(trailingBytes.count - witnessSize) }
             }
+            return true
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             trace.completed(task: task, error: error)
+            finish(error: error, requestURL: task.currentRequest?.url)
+        }
+
+        func finish(error: Error?, requestURL: URL?) {
             let createdFile = handle != nil
             if let handle {
                 do { try handle.close() }
@@ -1216,7 +1363,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                 result = .diskFailed
                 outcome = "diskFailed"
             } else if let chunk, receivedBytes == range.count {
-                result = .finished(TransferEnd(chunk: chunk, failure: nil))
+                result = .finished(TransferEnd(chunk: chunk, failure: nil, directHTTP2: directHTTP2))
                 outcome = "complete"
             } else {
                 let resolveAgain = status.map { AVIOReader.isResolvedExpiryStatus($0) || (300..<400).contains($0) } ?? false
@@ -1228,17 +1375,19 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                                              retryAfter: retryAfter, resolveAgain: resolveAgain,
                                              sourceRefusedCredentials: sourceRefusedCredentials,
                                              isTransient: admitted || transientStatus || transientNetworkError,
-                                             identityUnverified: identityUnverified)
+                                             identityUnverified: identityUnverified),
+                    directHTTP2: directHTTP2
                 ))
                 outcome = chunk == nil ? "unusable" : "shortPrefix"
             }
             if let diagnostics {
                 let headerMs = headersAt.map { SourceDiskReadAheadDiagnostics.elapsedMilliseconds(since: startedAt, to: $0) }
                 let firstByteMs = payloadAt.map { SourceDiskReadAheadDiagnostics.elapsedMilliseconds(since: startedAt, to: $0) }
-                diagnostics.record("range_finished \(rangeLabel) host=\(responseHost ?? SourceDiskReadAheadDiagnostics.host(task.currentRequest?.url))"
+                diagnostics.record("range_finished \(rangeLabel) host=\(responseHost ?? SourceDiskReadAheadDiagnostics.host(requestURL))"
                     + " outcome=\(outcome) status=\(status.map(String.init) ?? "unknown")"
                     + " headers_ms=\(headerMs.map(String.init) ?? "unknown") first_byte_ms=\(firstByteMs.map(String.init) ?? "unknown")"
                     + " elapsed_ms=\(SourceDiskReadAheadDiagnostics.elapsedMilliseconds(since: startedAt))"
+                    + " write_us=\(writeNanoseconds / 1000)"
                     + " wire_bytes=\(wireBytes) retry_after_s=\(retryAfter.map { String(format: "%.3f", $0) } ?? "unknown")"
                     + " url_error=\(networkCode.map(String.init) ?? "unknown")")
             }
@@ -1247,13 +1396,25 @@ final class SourceDiskReadAhead: @unchecked Sendable {
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
             trace.metrics(task: task, metrics: metrics)
+            if let final = metrics.transactionMetrics.last {
+                directHTTP2 = final.resourceFetchType == .networkLoad && final.networkProtocolName == "h2"
+                    && !final.isProxyConnection && !final.isConstrained
+            }
             guard let diagnostics else { return }
             for transaction in metrics.transactionMetrics {
                 diagnostics.record("range_transport \(rangeLabel)"
                     + " host=\(SourceDiskReadAheadDiagnostics.host(transaction.request.url))"
                     + " protocol=\(SourceDiskReadAheadDiagnostics.networkProtocol(transaction.networkProtocolName))"
-                    + " proxy=\(transaction.isProxyConnection) reused=\(transaction.isReusedConnection)")
+                    + " proxy=\(transaction.isProxyConnection) reused=\(transaction.isReusedConnection)"
+                    + " cellular=\(transaction.isCellular) constrained=\(transaction.isConstrained)"
+                    + " network_first_byte_ms=\(time(from: transaction.requestEndDate, to: transaction.responseStartDate))"
+                    + " network_body_ms=\(time(from: transaction.responseStartDate, to: transaction.responseEndDate))")
             }
+        }
+
+        private func time(from start: Date?, to end: Date?) -> String {
+            guard let start, let end, end >= start else { return "unknown" }
+            return String(Int64((end.timeIntervalSince(start) * 1000).rounded()))
         }
 
         private var rangeLabel: String {

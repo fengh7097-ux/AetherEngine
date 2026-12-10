@@ -106,8 +106,9 @@ struct SourceDiskReadAheadTests {
         #expect(origin.requests.count == 2)
     }
 
-    @Test("Four ranges overlap, and out-of-order disk coverage leaves the first gap visible")
-    func parallelRangesLeaveGapUntilEarlierBytesArrive() async throws {
+    @Test("Four ranges overlap, and out-of-order disk coverage leaves the first gap visible",
+          arguments: [false, true])
+    func parallelRangesLeaveGapUntilEarlierBytesArrive(http1: Bool) async throws {
         let block = 8 << 20
         let firstBlock = 1 << 20
         let budget = firstBlock + 3 * block
@@ -120,7 +121,7 @@ struct SourceDiskReadAheadTests {
             return Self.pinnedResponse(to: request, bytes: bytes)
         })
         defer { first.open(); rest.open(); origin.stop() }
-        let cache = try Self.makeCache(origin, size: bytes.count, budget: budget)
+        let cache = try Self.makeCache(origin, size: bytes.count, budget: budget, http1: http1)
         defer { cache.close() }
         cache.start(offset: 0, seed: Data())
 
@@ -147,8 +148,9 @@ struct SourceDiskReadAheadTests {
         #expect(origin.requests.count == 4)
     }
 
-    @Test("A cold seek cancels the old request and honors the shared one-request limit")
-    func coldSeekPreemptsWorkerWithoutExceedingOriginLimit() async throws {
+    @Test("A cold seek cancels the old request and honors the shared one-request limit",
+          arguments: [false, true])
+    func coldSeekPreemptsWorkerWithoutExceedingOriginLimit(http1: Bool) async throws {
         let budget = 32 << 20
         let destination = 40 << 20
         var media = Data(repeating: 0x39, count: 48 << 20)
@@ -164,7 +166,7 @@ struct SourceDiskReadAheadTests {
         let limiter = OriginRequestBudget.shared
         limiter.setHostLimit(1, for: url)
         defer { limiter.setHostLimit(nil, for: url) }
-        let cache = try Self.makeCache(origin, size: bytes.count, budget: budget)
+        let cache = try Self.makeCache(origin, size: bytes.count, budget: budget, http1: http1)
         defer { cache.close() }
         cache.start(offset: 0, seed: Data())
         try await waitFor { stale.entered || cache.status == nil }
@@ -185,8 +187,8 @@ struct SourceDiskReadAheadTests {
     }
 
     @Test("A failed next range leaves the current window readable until the missing bytes are refilled",
-          arguments: [0, 1, 2])
-    func failedNextRangeKeepsResidentBytes(seeksDuringRepair: Int) async throws {
+          arguments: [0, 1, 2], [false, true])
+    func failedNextRangeKeepsResidentBytes(seeksDuringRepair: Int, http1: Bool) async throws {
         let first = 1 << 20
         let budget = first + (8 << 20)
         let bytes = Data(repeating: 0x58, count: budget)
@@ -207,7 +209,11 @@ struct SourceDiskReadAheadTests {
             return Self.pinnedResponse(to: request, bytes: bytes)
         })
         defer { fail.open(); repair.open(); origin.stop() }
-        let cache = try Self.makeCache(origin, size: bytes.count, budget: budget)
+        let diagnostics = SourceDiskReadAheadDiagnostics()
+        let cache = try Self.makeCache(
+            origin, size: bytes.count, budget: budget,
+            context: .init(playbackID: UUID(), attemptID: UUID(), diskReadAheadDiagnostics: diagnostics), http1: http1
+        )
         defer { cache.close() }
         cache.start(offset: 0, seed: Data())
 
@@ -217,6 +223,9 @@ struct SourceDiskReadAheadTests {
         let duringRetry = try #require(cache.status, "A single failed Range must not close the original-byte store")
         #expect(duringRetry.aheadBytes == Int64(first))
         #expect(duringRetry.cachedByteRanges == [0..<Int64(first)])
+        if http1 {
+            #expect(diagnostics.report().contains("route=urlSession reason=transferFailed"))
+        }
         var byte: UInt8 = 0
         guard case .bytes(1) = cache.read(into: &byte, size: 1, offset: 0, interrupted: { false }) else {
             Issue.record("Verified bytes became unreadable while a later gap was being retried")
@@ -415,15 +424,22 @@ struct SourceDiskReadAheadTests {
 
     private static func makeCache(
         _ origin: ProbeHTTPTestOrigin, size: Int, budget: Int, path: String = "/movie",
-        headers: [String: String] = [:], context: SourceNetworkDiagnostics.Context? = nil
+        headers: [String: String] = [:], context: SourceNetworkDiagnostics.Context? = nil, http1: Bool = false
     ) throws -> SourceDiskReadAhead {
         let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)\(path)"))
         let response = try #require(HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
             "Content-Range": "bytes 0-0/\(size)", "ETag": "\"pinned\"",
         ]))
         let representation = try #require(SourceDiskReadAhead.Representation(response: response, start: 0, end: 0))
-        let cache = SourceDiskReadAhead(representation: representation, requestedBytes: budget,
-                                        headers: headers, diagnosticContext: context, onReceive: { _ in })
+        var transport = SourceDiskRangeTransportPolicy(adaptive: http1)
+        if http1 {
+            for _ in 0..<8 {
+                transport.completed(route: .urlSession, bytes: 8 << 20, milliseconds: 6_000, canTryHTTP1: true)
+            }
+            #expect(transport.route == .http1)
+        }
+        let cache = SourceDiskReadAhead(representation: representation, requestedBytes: budget, headers: headers,
+                                        transportPolicy: transport, diagnosticContext: context, onReceive: { _ in })
         return try #require(cache)
     }
 

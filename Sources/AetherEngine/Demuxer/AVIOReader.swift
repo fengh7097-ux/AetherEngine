@@ -889,6 +889,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     // The opening response and the disk-reader handover are checked under winCond.
     private let sourceDiskReadAheadBytes: Int?
     private let sourceDiskReadAheadRetentionID: String?
+    private let adaptsSourceDiskReadAheadTransport: Bool
     private var openingDiskRepresentation: SourceDiskReadAhead.Representation?
     private var sourceDiskRepresentation: SourceDiskReadAhead.Representation?
     private var cachedSourceRejected = false
@@ -1471,11 +1472,12 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// AE#927: grows a controlled probe's sequential ranges. Demux thread only, like `position`.
     private var probeRangeGrowth: ProbeRangeGrowth?
 
-    init(url: URL, extraHeaders: [String: String] = [:], label: String = "source", chunkSize: Int = 4 * 1024 * 1024, prefetchEnabled: Bool = true, isLive: Bool = false, chunkRequestTimeout: TimeInterval = 35, chunkMaxRetries: Int = 3, boundedInitialFetch: Int64? = nil, sequentialOnly: Bool = false, connStallTimeout: TimeInterval = AVIOReader.connStallTimeoutDefault, trickleFloorBytes: Int64? = nil, windowHighWater: Int? = nil, streamHighWater: Int? = nil, detourIdleSeconds: TimeInterval? = nil, detourFetchBudget: TimeInterval? = nil, heldConnection: Bool = false, probeControl: ProbeControl? = nil, probeRequestSession: URLSession? = nil, probeRangeCeiling: Int? = nil, sourceOpenPolicy: SourceOpenPolicy = .init(), requestHeaderStore: RequestHeaderStore? = nil, backoffScale: Double = 1, pinIdleSeconds: TimeInterval = AVIOReader.pinIdleRepinSecondsDefault, liveRefusalRetryBudget: TimeInterval = AVIOReader.liveRefusalRetryBudget, persistentRequestSession: URLSession? = nil, diagnosticContext: SourceNetworkDiagnostics.Context? = SourceNetworkDiagnostics.context, routesDiscMediaType: Bool = false, liveReopenURL: (@Sendable (URL) -> URL?)? = nil, sourceDiskReadAheadBytes: Int? = nil, sourceDiskReadAheadRetentionID: String? = nil) {
+    init(url: URL, extraHeaders: [String: String] = [:], label: String = "source", chunkSize: Int = 4 * 1024 * 1024, prefetchEnabled: Bool = true, isLive: Bool = false, chunkRequestTimeout: TimeInterval = 35, chunkMaxRetries: Int = 3, boundedInitialFetch: Int64? = nil, sequentialOnly: Bool = false, connStallTimeout: TimeInterval = AVIOReader.connStallTimeoutDefault, trickleFloorBytes: Int64? = nil, windowHighWater: Int? = nil, streamHighWater: Int? = nil, detourIdleSeconds: TimeInterval? = nil, detourFetchBudget: TimeInterval? = nil, heldConnection: Bool = false, probeControl: ProbeControl? = nil, probeRequestSession: URLSession? = nil, probeRangeCeiling: Int? = nil, sourceOpenPolicy: SourceOpenPolicy = .init(), requestHeaderStore: RequestHeaderStore? = nil, backoffScale: Double = 1, pinIdleSeconds: TimeInterval = AVIOReader.pinIdleRepinSecondsDefault, liveRefusalRetryBudget: TimeInterval = AVIOReader.liveRefusalRetryBudget, persistentRequestSession: URLSession? = nil, diagnosticContext: SourceNetworkDiagnostics.Context? = SourceNetworkDiagnostics.context, routesDiscMediaType: Bool = false, liveReopenURL: (@Sendable (URL) -> URL?)? = nil, sourceDiskReadAheadBytes: Int? = nil, sourceDiskReadAheadRetentionID: String? = nil, adaptsSourceDiskReadAheadTransport: Bool = false) {
         self.diagnosticContext = diagnosticContext
         self.routesDiscMediaType = routesDiscMediaType
         self.sourceOpenPolicy = sourceOpenPolicy
         self.sourceDiskReadAheadRetentionID = sourceDiskReadAheadRetentionID.flatMap { $0.isEmpty ? nil : $0 }
+        self.adaptsSourceDiskReadAheadTransport = adaptsSourceDiskReadAheadTransport
         self.sourceDiskReadAheadBytes = sourceDiskReadAheadBytes.map { max(0, $0) }.flatMap { $0 > 0 ? $0 : nil }
         self.persistentRequestSession = persistentRequestSession
         self.probeControl = probeControl
@@ -1930,6 +1932,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         guard let cache = SourceDiskReadAhead(
             representation: identity, requestedBytes: requested, sourceURL: url,
             retentionID: sourceDiskReadAheadRetentionID, headers: openedHeaders, requestHeaders: requestHeaderStore,
+            transportPolicy: .init(adaptive: adaptsSourceDiskReadAheadTransport && identity.url.scheme == "https"),
             diagnosticContext: diagnosticContext, onReceive: { [weak self] in self?.addBytesFetched($0) }
         ) else {
             diagnosticContext?.diskReadAheadDiagnostics?.recordState("diskUnavailable")

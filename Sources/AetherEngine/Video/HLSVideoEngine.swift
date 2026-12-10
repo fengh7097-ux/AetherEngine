@@ -1370,7 +1370,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
         sessionCacheHardLimitBytes: Int? = nil,
         sessionCacheFreeReserveBytes: Int = 0,
         sourceDiskReadAheadBytes: Int? = nil,
-        sourceDiskReadAheadRetentionID: String? = nil
+        sourceDiskReadAheadRetentionID: String? = nil,
+        adaptsSourceDiskReadAheadTransport: Bool = false
     ) {
         self.sourceURL = url
         self.refusalBooksURL = refusalBooksURL ?? url
@@ -1393,7 +1394,9 @@ public final class HLSVideoEngine: @unchecked Sendable {
             .withSourceOpenPolicy(sourceOpenPolicy)
             .withUntaggedVideoColor(untaggedVideoColor)
             .withDiagnosticContext(diagnosticContext)
-            .withSourceDiskReadAhead(sourceDiskReadAheadBytes, retentionID: sourceDiskReadAheadRetentionID)
+            .withSourceDiskReadAhead(
+                sourceDiskReadAheadBytes, retentionID: sourceDiskReadAheadRetentionID,
+                adaptiveTransport: adaptsSourceDiskReadAheadTransport)
         let companionBaseProfile: DemuxerOpenProfile = companionAudioReader is HLSLiveIngestReader
             ? .liveHLSAudioIngest
             : baseOpenProfile
@@ -1677,7 +1680,9 @@ public final class HLSVideoEngine: @unchecked Sendable {
             .withSequentialOrigin(sequentialOrigin, declaredDuration: declaredDurationSeconds)
             .withHeldSourceConnection(heldSourceConnection)
             .withRequestHeaders(requestHeaders)
-            .withSourceDiskReadAhead(openProfile.sourceDiskReadAheadBytes, retentionID: openProfile.sourceDiskReadAheadRetentionID)
+            .withSourceDiskReadAhead(
+                openProfile.sourceDiskReadAheadBytes, retentionID: openProfile.sourceDiskReadAheadRetentionID,
+                adaptiveTransport: openProfile.adaptsSourceDiskReadAheadTransport)
     }
 
     /// `LoadOptions.sequentialOrigin` for this session. Gates the VOD readError revive
