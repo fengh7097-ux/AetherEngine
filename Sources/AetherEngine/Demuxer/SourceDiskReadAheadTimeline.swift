@@ -18,7 +18,9 @@ public struct SourceDiskReadAheadTimeline: Sendable {
             let time = Double(pts) * secondsPerTick - origin
             guard time.isFinite else { continue }
             if let last = points.last {
-                if pos == last.byte, time == last.time { continue }
+                // Matroska can index several keyframes at the same cluster byte offset.
+                // The first time for that offset is the conservative interval boundary.
+                if pos == last.byte { continue }
                 // An index for a nonmonotonic file layout cannot certify ranges this way.
                 guard pos > last.byte, time > last.time else { return nil }
             }

@@ -15,6 +15,15 @@ struct SourceDiskReadAheadTimelineTests {
         #expect(timeline.timeRanges(coveredBy: [311..<500]).isEmpty)
     }
 
+    @Test("Multiple Matroska keyframes in one cluster share its earliest boundary")
+    func repeatedClusterOffsets() throws {
+        let timeline = try #require(SourceDiskReadAheadTimeline(
+            entries: [(0, 50), (1, 50), (2, 100), (3, 160)],
+            secondsPerTick: 1, origin: 0
+        ))
+        #expect(timeline.timeRanges(coveredBy: [50..<100]) == [0.0...2.0])
+    }
+
     @Test("Declines a sparse or nonmonotonic file index")
     func unprojectableIndex() {
         #expect(SourceDiskReadAheadTimeline(entries: [(1, 10)], secondsPerTick: 1, origin: 0) == nil)
