@@ -1,0 +1,16 @@
+name: Guangya Range verification
+on:
+  push:
+    branches: [codex/verify-guangya-range]
+permissions:
+  contents: read
+jobs:
+  range-engine:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify parallel disk reads and recovery
+        run: xcrun swift test --filter 'SourceDiskRangeTransportPolicyTests|SourceDiskReadAheadTests|Issue732PersistentHTTP1Tests'
