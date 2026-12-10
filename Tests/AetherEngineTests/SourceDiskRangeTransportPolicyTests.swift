@@ -58,8 +58,10 @@ struct SourceDiskRangeTransportPolicyTests {
     func unsaturatedTrialExpires() {
         var policy = SourceDiskRangeTransportPolicy(adaptive: true)
         feed(&policy, route: .urlSession, milliseconds: 6_000)
-        #expect(policy.beginHTTP1(at: 100))
-        #expect(!policy.beginHTTP1(at: 40_100))
+        let first = policy.beginHTTP1(at: 100)
+        let afterDeadline = policy.beginHTTP1(at: 40_100)
+        #expect(first)
+        #expect(!afterDeadline)
         #expect(policy.route == .urlSession)
         #expect(policy.decision?.reason == .insufficientSamples)
     }
@@ -68,8 +70,12 @@ struct SourceDiskRangeTransportPolicyTests {
     func trialStopsAtRequestLimit() {
         var policy = SourceDiskRangeTransportPolicy(adaptive: true)
         feed(&policy, route: .urlSession, milliseconds: 6_000)
-        for _ in 0..<16 { #expect(policy.beginHTTP1(at: 100)) }
-        #expect(!policy.beginHTTP1(at: 100))
+        for _ in 0..<16 {
+            let admitted = policy.beginHTTP1(at: 100)
+            #expect(admitted)
+        }
+        let beyondLimit = policy.beginHTTP1(at: 100)
+        #expect(!beyondLimit)
         #expect(policy.route == .urlSession)
     }
 
