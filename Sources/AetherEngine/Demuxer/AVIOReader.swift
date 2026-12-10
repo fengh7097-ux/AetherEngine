@@ -1932,7 +1932,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         guard let cache = SourceDiskReadAhead(
             representation: identity, requestedBytes: requested, sourceURL: url,
             retentionID: sourceDiskReadAheadRetentionID, headers: openedHeaders, requestHeaders: requestHeaderStore,
-            transportPolicy: .init(adaptive: adaptsSourceDiskReadAheadTransport && identity.url.scheme == "https"),
+            transportPolicy: .init(adaptive: adaptsSourceDiskReadAheadTransport && identity.url.scheme == "https"
+                && RedirectHeaderPolicy.credentialsAllowed(from: url, to: identity.url)),
             diagnosticContext: diagnosticContext, onReceive: { [weak self] in self?.addBytesFetched($0) }
         ) else {
             diagnosticContext?.diskReadAheadDiagnostics?.recordState("diskUnavailable")

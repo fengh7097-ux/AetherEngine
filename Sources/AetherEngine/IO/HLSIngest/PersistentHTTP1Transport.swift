@@ -180,7 +180,7 @@ final class PersistentHTTP1Transport: @unchecked Sendable {
         var connection = try await checkOut(origin)
         do {
             return (connection, try await connection.sendRequest(target: target, headers: headers), connection.requestCount > 1)
-        } catch PersistentHTTP1Connection.ConnectionError.staleKeepAlive where connection.requestCount > 1 {
+        } catch PersistentHTTP1Connection.ConnectionError.staleKeepAlive where !pinnedRange && connection.requestCount > 1 {
             connection.retire(reason: "stale keep-alive")
             do {
                 try Task.checkCancellation()

@@ -69,15 +69,16 @@ struct SourceDiskReadAheadTests {
         #expect(SourceDiskReadAhead.retryAfter(in: response, now: Date(timeIntervalSince1970: 0)) == 33)
     }
 
-    @Test("The Range report carries real status and retry timing without credentials")
-    func reportsRefusedRangeWithoutSourceSecrets() async throws {
+    @Test("Each Range transport honors Retry-After and reports status without credentials",
+          arguments: [502, 429], [false, true])
+    func reportsRefusedRangeWithoutSourceSecrets(status: Int, http1: Bool) async throws {
         let firstBlock = 1 << 20
         let bytes = Data(repeating: 0x65, count: 2 * firstBlock)
         let origin = try ProbeHTTPTestOrigin(data: bytes, response: { request, _ in
             if request.range?.hasPrefix("bytes=0-") == true {
                 return Self.pinnedResponse(to: request, bytes: bytes)
             }
-            return Data("HTTP/1.1 502 Bad Gateway\r\nRetry-After: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            return Data("HTTP/1.1 \(status) Refused\r\nRetry-After: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
         })
         defer { origin.stop() }
         let diagnostics = SourceDiskReadAheadDiagnostics()
@@ -85,14 +86,15 @@ struct SourceDiskReadAheadTests {
             origin, size: bytes.count, budget: bytes.count,
             path: "/private-file-name?signature=synthetic-signature",
             headers: ["Authorization": "Bearer synthetic-authorization"],
-            context: .init(playbackID: UUID(), attemptID: UUID(), diskReadAheadDiagnostics: diagnostics)
+            context: .init(playbackID: UUID(), attemptID: UUID(), diskReadAheadDiagnostics: diagnostics), http1: http1
         )
         defer { cache.close() }
         cache.start(offset: 0, seed: Data())
 
         try await waitFor {
             let report = diagnostics.report()
-            return report.contains("state=gapBackoff") && report.contains("status=502")
+            return (report.contains("state=gapBackoff") || report.contains("state=originPacing"))
+                && report.contains("status=\(status)")
                 && report.contains("contiguous_ahead_bytes=\(firstBlock)")
         }
         let report = diagnostics.report()
