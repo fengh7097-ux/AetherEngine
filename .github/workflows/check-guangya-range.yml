@@ -1,0 +1,16 @@
+name: Guangya Range Engine Tests
+on:
+  push:
+    branches: [codex/check-guangya-range-engine]
+permissions:
+  contents: read
+jobs:
+  range-engine:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify parallel cache, seek, recovery and transport selection
+        run: xcrun swift test --filter 'SourceDiskRangeTransportPolicyTests|SourceDiskReadAheadTests|Issue732PersistentHTTP1Tests'
