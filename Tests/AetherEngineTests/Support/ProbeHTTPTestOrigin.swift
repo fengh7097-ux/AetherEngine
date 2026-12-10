@@ -32,16 +32,19 @@ final class ProbeHTTPTestOrigin: @unchecked Sendable {
     private let stage: Stage?
     private let stallOpenEndedBody: Bool
     private let onBlocked: @Sendable () -> Void
+    private let pauseCustomResponseAfterBytes: Int?
     private let response: (@Sendable (Request, Int) -> Data?)?
     private let state = ProbeTestBox(State())
 
     init(data: Data, stage: Stage? = nil, stallOpenEndedBody: Bool = false,
          onBlocked: @escaping @Sendable () -> Void = {},
+         pauseCustomResponseAfterBytes: Int? = nil,
          response: (@Sendable (Request, Int) -> Data?)? = nil) throws {
         self.data = data
         self.stage = stage
         self.stallOpenEndedBody = stallOpenEndedBody
         self.onBlocked = onBlocked
+        self.pauseCustomResponseAfterBytes = pauseCustomResponseAfterBytes
         self.response = response
         guard let (fd, boundPort) = LoopbackPort.listen(backlog: 16) else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -168,7 +171,14 @@ final class ProbeHTTPTestOrigin: @unchecked Sendable {
         guard !state.value.stopping else { return }
 
         if let custom = response?(request, index) {
-            _ = writeFully(fd, data: custom)
+            if index == 0, let split = pauseCustomResponseAfterBytes, split > 0, split < custom.count {
+                guard writeFully(fd, data: custom.prefix(split)) else { return }
+                park()
+                guard !state.value.stopping else { return }
+                _ = writeFully(fd, data: custom.dropFirst(split))
+            } else {
+                _ = writeFully(fd, data: custom)
+            }
             return
         }
 

@@ -2750,11 +2750,29 @@ without waiting to fill the window. A cold seek prioritizes the new offset. Soft
 playback retains a small in-memory packet queue while the original bytes are cached on
 disk. Native loopback playback still keeps its working fMP4 segment cache.
 
+Each admitted range stages incoming bytes in its own temporary file. Completion checks
+the range and adjacent overlap before publishing its extent and freeing the slot. Fast
+transfers can use larger ranges when enough contiguous bytes are already available.
+The shared origin request budget and the earliest missing range's Retry-After still
+govern admission. Temporary files and pending reservations count against the disk budget.
+
 `AetherEngine.sourceDiskReadAheadStatus` returns a `SourceDiskReadAheadStatus` snapshot
 for the active reader, or nil when the disk window is unavailable. `residentBytes` counts
 committed original bytes, `effectiveBudgetBytes` shows the disk ceiling, and `aheadBytes`
-counts continuous bytes resident from the source reader's current position. None measures
-the duration of decoded or independently playable audio and video.
+counts continuous bytes resident from the source reader's current position. `stagedBytes`
+counts bytes written by unfinished transfers. `activeRequests` counts in-flight requests,
+including any that have been canceled and are still awaiting completion. `receivingRequests`
+counts requests that delivered data during the last second and `requestLimit` is the current
+admission ceiling. Byte counts describe the source reader. Playable audio and video have
+their own buffer measurements.
+
+For a bounded text export, create a `SourceDiskReadAheadDiagnostics` per playback attempt
+and pass it as `diskReadAheadDiagnostics` on the `SourceNetworkDiagnostics.Context`
+in `LoadOptions.sourceDiagnosticsContext` or `NativeHTTPPlaybackAsset.open`. Its
+`report()` method includes request offsets, timing, HTTP status, parsed Retry-After,
+and URLSession's observed protocol and proxy flag. It records hosts and excludes URL paths,
+queries, credentials, headers and bodies. The host can keep or discard the report with its
+own playback history.
 
 ### Session cache budget and status
 

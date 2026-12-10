@@ -928,7 +928,19 @@ final class OriginRequestBudget: @unchecked Sendable {
     /// given up the only thing it was for and still costs the origin a request. nil means "do not
     /// make this request at all", which is a complete answer for a fetch nobody is waiting on.
     func tryAcquire(for url: URL, label: String) -> Ticket? {
-        guard let raw = Self.originKey(for: url) else { return nil }
+        guard case .granted(let ticket) = immediateAdmission(for: url, label: label) else { return nil }
+        return ticket
+    }
+
+    enum ImmediateAdmission {
+        case granted(Ticket)
+        case concurrencyLimited
+        case paced(wait: TimeInterval)
+        case invalidOrigin
+    }
+
+    func immediateAdmission(for url: URL, label: String) -> ImmediateAdmission {
+        guard let raw = Self.originKey(for: url) else { return .invalidOrigin }
         lock.lock(); defer { lock.unlock() }
         let key = headLocked(raw)
         var state = origins[key] ?? OriginState()
@@ -936,25 +948,24 @@ final class OriginRequestBudget: @unchecked Sendable {
         disarmPacerIfQuietLocked(&state, at: instant)
         origins[key] = state
         guard canFastPathGrantLocked([(head: key, raw: raw)]) else {
-            return nil
+            return .concurrencyLimited
         }
         state = origins[key] ?? state
         if let quietUntil = state.quietUntil {
             guard instant >= quietUntil else {
-                origins[key] = state
-                return nil
+                return .paced(wait: Self.elapsedSeconds(from: instant, to: quietUntil))
             }
             refillPacerLocked(&state, at: instant)
             guard state.tokens >= 1 else {
                 origins[key] = state
-                return nil
+                return .paced(wait: (1 - state.tokens) / Self.pacerRefillPerSecond)
             }
             state.tokens -= 1
         }
         state.inflight += 1
         state.peakInflight = max(state.peakInflight, state.inflight)
         origins[key] = state
-        return Ticket(key: raw, label: label, waitedMs: 0, granted: true)
+        return .granted(Ticket(key: raw, label: label, waitedMs: 0, granted: true))
     }
 
     func release(_ ticket: Ticket?) {
@@ -1006,7 +1017,8 @@ final class OriginRequestBudget: @unchecked Sendable {
                 Self.maximumQuietPeriod,
                 Self.firstQuietPeriod * pow(2, Double(exponent)))
             let asked = retryAfter.map { max(0, $0) } ?? exponentialQuiet
-            state.quietUntil = instant + (quietPeriodCapForTesting.map { min(asked, $0) } ?? asked)
+            let quietUntil = instant + (quietPeriodCapForTesting.map { min(asked, $0) } ?? asked)
+            state.quietUntil = max(state.quietUntil ?? instant, quietUntil)
         }
         let previous = state.limit
         let basis = state.learnedLimit ?? state.limit ?? max(1, state.peakInflight)
@@ -1027,8 +1039,9 @@ final class OriginRequestBudget: @unchecked Sendable {
     }
 
     /// Only complete ranges that passed the source-byte cache's resource checks call this.
-    func noteSuccessfulDiskRange(for url: URL, maximumConcurrent: Int) {
-        guard let raw = Self.originKey(for: url) else { return }
+    @discardableResult
+    func noteSuccessfulDiskRange(for url: URL, maximumConcurrent: Int) -> Bool {
+        guard let raw = Self.originKey(for: url) else { return false }
         let instant = now()
         lock.lock()
         let key = headLocked(raw)
@@ -1040,7 +1053,7 @@ final class OriginRequestBudget: @unchecked Sendable {
               state.lastDiskRecoveryStepAt.map({
                   Self.elapsedSeconds(from: $0, to: instant) >= Self.diskRecoveryStepSeconds
               }) ?? true
-        else { lock.unlock(); return }
+        else { lock.unlock(); return false }
         disarmPacerIfQuietLocked(&state, at: instant)
         let next = limit + 1
         state.learnedLimit = next
@@ -1052,6 +1065,7 @@ final class OriginRequestBudget: @unchecked Sendable {
         for waiter in woken { waiter.signal() }
         EngineLog.emit("[OriginBudget] concurrency budget recovered after a validated disk range: \(limit) -> \(next)",
                        category: .demux)
+        return true
     }
 
     /// Record that a refusal happened while fetching this source, WITHOUT touching the concurrency

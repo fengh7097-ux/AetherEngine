@@ -383,6 +383,24 @@ struct OriginRequestBudgetTests {
         budget.release(ticket)
     }
 
+    @Test("A shorter refusal cannot reopen the shared origin during a longer Retry-After")
+    func laterRefusalKeepsTheOutstandingQuietPeriod() {
+        let clock = ManualDispatchClock()
+        let budget = freshBudget(now: clock.now)
+        budget.noteRefusal(for: url, status: 429, retryAfter: 37)
+        clock.advance(by: 1)
+        budget.noteRefusal(for: sameOriginRotatedToken, status: 503, retryAfter: 2)
+        guard case .paced(let wait) = budget.immediateAdmission(for: url, label: "disk") else {
+            Issue.record("The origin should still be honoring its first retry deadline")
+            return
+        }
+        #expect(abs(wait - 36) < 0.01)
+        clock.advance(by: 36)
+        let ticket = budget.tryAcquire(for: url, label: "disk")
+        #expect(ticket?.granted == true)
+        budget.release(ticket)
+    }
+
     @Test("refusals in one streak double the quiet period and cap it at fifteen seconds")
     func refusalQuietPeriodDoublesAndCaps() {
         let clock = ManualDispatchClock()

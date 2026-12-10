@@ -20,7 +20,8 @@ public final class NativeHTTPPlaybackAsset: NSObject, AVAssetResourceLoaderDeleg
     /// files can still use the ordinary seekable reader if disk read-ahead is unavailable.
     public static func open(
         url: URL, headers: [String: String] = [:], diskReadAheadBytes: Int,
-        sourceDiskReadAheadRetentionID: String? = nil, filenameExtensionHint: String? = nil, mimeTypeHint: String? = nil
+        sourceDiskReadAheadRetentionID: String? = nil, filenameExtensionHint: String? = nil, mimeTypeHint: String? = nil,
+        sourceDiagnosticsContext: SourceNetworkDiagnostics.Context? = nil
     ) async -> NativeHTTPPlaybackAsset? {
         guard diskReadAheadBytes > 0 || !headers.isEmpty,
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
@@ -28,7 +29,8 @@ public final class NativeHTTPPlaybackAsset: NSObject, AVAssetResourceLoaderDeleg
               !["m3u", "m3u8", "mpd"].contains(url.pathExtension.lowercased()),
               !Task.isCancelled else { return nil }
         guard let source = await NativeHTTPByteSource.open(
-            url: url, headers: headers, diskReadAheadBytes: diskReadAheadBytes, retentionID: sourceDiskReadAheadRetentionID
+            url: url, headers: headers, diskReadAheadBytes: diskReadAheadBytes, retentionID: sourceDiskReadAheadRetentionID,
+            diagnosticContext: sourceDiagnosticsContext
         ) else { return nil }
 
         let mimeTypes = [source.reader.openResponseContentType, mimeTypeHint].compactMap { $0 }
@@ -146,12 +148,14 @@ private final class NativeHTTPByteSource: Sendable {
 
     deinit { close() }
 
-    static func open(url: URL, headers: [String: String], diskReadAheadBytes: Int, retentionID: String?) async -> NativeHTTPByteSource? {
+    static func open(url: URL, headers: [String: String], diskReadAheadBytes: Int, retentionID: String?,
+                     diagnosticContext: SourceNetworkDiagnostics.Context?) async -> NativeHTTPByteSource? {
         let queue = DispatchQueue(label: "aether.native-http-byte-source", qos: .userInitiated)
         let timeout: TimeInterval = headers.isEmpty ? 3 : 8
         let reader = AVIOReader(url: url, extraHeaders: headers, label: "native HTTP",
                                 boundedInitialFetch: 256 << 10,
                                 sourceOpenPolicy: .init(firstByteTimeout: timeout, sizeProbeTimeout: timeout),
+                                diagnosticContext: diagnosticContext,
                                 sourceDiskReadAheadBytes: diskReadAheadBytes, sourceDiskReadAheadRetentionID: retentionID)
         let source: NativeHTTPByteSource? = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in

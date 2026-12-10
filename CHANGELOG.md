@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- **Opt-in original-byte HTTP disk read-ahead.** Seekable HTTP files with a verified representation can fill a bounded temporary disk window while playback is paused. The playback reader prioritizes cold seeks without waiting for the whole window to fill.
+- **Opt-in original-byte HTTP disk read-ahead.** Seekable HTTP files with a verified representation can fill a bounded temporary disk window while playback is paused. Range bodies stream to disk, and each completed transfer frees its network slot immediately after verification. The playback reader prioritizes cold seeks, honors server retry delays and can report request timing and disk coverage for diagnosis.
 
 - **Fast live joins with rewind.** Automatic continuous-stream DVR playback can start on the first buffered keyframe without waiting for the connect burst to settle. If the first burst runs dry, audio can resume at the direct player's startup lead rather than wait for another whole burst. A host can promote an opted-in preview's playback cushion to DVR without reopening the stream.
 

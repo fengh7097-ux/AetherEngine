@@ -2,8 +2,110 @@ import Foundation
 import Testing
 @testable import AetherEngine
 
-@Suite("Raw HTTP disk read-ahead", .offCooperativePool, .timeLimit(.minutes(2)))
+@Suite("Raw HTTP disk read-ahead", .offCooperativePool, .timeLimit(.minutes(3)))
 struct SourceDiskReadAheadTests {
+    @Test("A partial response stages to disk without exposing it as verified coverage")
+    func stagesPartialResponseBeforePublishingCoverage() async throws {
+        let bytes = Data(repeating: 0x67, count: 1 << 20)
+        let origin = try ProbeHTTPTestOrigin(data: bytes, pauseCustomResponseAfterBytes: 512 << 10) { request, _ in
+            Self.pinnedResponse(to: request, bytes: bytes)
+        }
+        defer { origin.stop() }
+        let cache = try Self.makeCache(origin, size: bytes.count, budget: bytes.count)
+        defer { cache.close() }
+        cache.start(offset: 0, seed: Data())
+
+        try await waitFor { origin.blocked.entered && (cache.status?.stagedBytes ?? 0) > 0 }
+        let waiting = try #require(cache.status)
+        #expect(waiting.activeRequests == 1)
+        #expect(waiting.residentBytes == 0)
+        #expect(waiting.aheadBytes == 0)
+        #expect(waiting.stagedBytes < Int64(bytes.count))
+
+        origin.blocked.open()
+        try await waitFor { cache.status?.aheadBytes == Int64(bytes.count) }
+        let completed = try #require(cache.status)
+        #expect(completed.stagedBytes == 0)
+        #expect(completed.activeRequests == 0)
+        #expect(completed.cachedByteRanges == [0..<Int64(bytes.count)])
+    }
+
+    @Test("A completed range frees its slot while earlier requests still wait for a response")
+    func refillsAnIndividualSlotWhileOtherRequestsWait() async throws {
+        let block = 8 << 20
+        let firstBlock = 1 << 20
+        let bytes = Data(repeating: 0x39, count: firstBlock + 4 * block)
+        let second = ProbeTestGate()
+        let other = ProbeTestGate()
+        let origin = try ProbeHTTPTestOrigin(data: bytes) { request, _ in
+            if request.range?.hasPrefix("bytes=\(firstBlock - 256)-") == true { second.wait() }
+            else { other.wait() }
+            return Self.pinnedResponse(to: request, bytes: bytes)
+        }
+        defer { second.open(); other.open(); origin.stop() }
+        let cache = try Self.makeCache(origin, size: bytes.count, budget: bytes.count)
+        defer { cache.close() }
+        cache.start(offset: 0, seed: Data())
+
+        try await waitFor { second.entered && origin.requests.count == 4 }
+        second.open()
+        try await waitFor { origin.requests.count == 5 }
+        let refilled = try #require(cache.status)
+        #expect(refilled.activeRequests == 4)
+        #expect(refilled.aheadBytes == 0)
+        #expect(refilled.cachedByteRanges == [Int64(firstBlock)..<Int64(firstBlock + block)])
+        #expect(Set(origin.requests.compactMap(\.range)).count == 5)
+
+        other.open()
+        try await waitFor { cache.status?.aheadBytes == Int64(bytes.count) }
+    }
+
+    @Test("Disk ranges honor server Retry-After beyond the legacy reconnect ceiling",
+          arguments: ["33", "Thu, 01 Jan 1970 00:00:33 GMT"])
+    func decodesFullRetryAfter(value: String) throws {
+        let url = try #require(URL(string: "http://127.0.0.1/movie"))
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 429, httpVersion: "HTTP/1.1",
+                                                   headerFields: ["Retry-After": value]))
+        #expect(SourceDiskReadAhead.retryAfter(in: response, now: Date(timeIntervalSince1970: 0)) == 33)
+    }
+
+    @Test("The Range report carries real status and retry timing without credentials")
+    func reportsRefusedRangeWithoutSourceSecrets() async throws {
+        let firstBlock = 1 << 20
+        let bytes = Data(repeating: 0x65, count: 2 * firstBlock)
+        let origin = try ProbeHTTPTestOrigin(data: bytes) { request, _ in
+            if request.range?.hasPrefix("bytes=0-") == true {
+                return Self.pinnedResponse(to: request, bytes: bytes)
+            }
+            return Data("HTTP/1.1 502 Bad Gateway\r\nRetry-After: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        }
+        defer { origin.stop() }
+        let diagnostics = SourceDiskReadAheadDiagnostics()
+        let cache = try Self.makeCache(
+            origin, size: bytes.count, budget: bytes.count,
+            path: "/private-file-name?signature=synthetic-signature",
+            headers: ["Authorization": "Bearer synthetic-authorization"],
+            context: .init(playbackID: UUID(), attemptID: UUID(), diskReadAheadDiagnostics: diagnostics)
+        )
+        defer { cache.close() }
+        cache.start(offset: 0, seed: Data())
+
+        try await waitFor {
+            let report = diagnostics.report()
+            return report.contains("state=gapBackoff") && report.contains("status=502")
+                && report.contains("contiguous_ahead_bytes=\(firstBlock)")
+        }
+        let report = diagnostics.report()
+        #expect(report.contains("retry_after_s=600.000"))
+        #expect(report.contains("host=127.0.0.1"))
+        #expect(report.contains("contiguous_ahead_bytes=\(firstBlock)"))
+        #expect(!report.contains("private-file-name"))
+        #expect(!report.contains("synthetic-signature"))
+        #expect(!report.contains("synthetic-authorization"))
+        #expect(!report.contains("\"pinned\""))
+        #expect(origin.requests.count == 2)
+    }
+
     @Test("Four ranges overlap, and out-of-order disk coverage leaves the first gap visible")
     func parallelRangesLeaveGapUntilEarlierBytesArrive() async throws {
         let block = 8 << 20
@@ -311,14 +413,17 @@ struct SourceDiskReadAheadTests {
         }
     }
 
-    private static func makeCache(_ origin: ProbeHTTPTestOrigin, size: Int, budget: Int) throws -> SourceDiskReadAhead {
-        let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)/movie"))
+    private static func makeCache(
+        _ origin: ProbeHTTPTestOrigin, size: Int, budget: Int, path: String = "/movie",
+        headers: [String: String] = [:], context: SourceNetworkDiagnostics.Context? = nil
+    ) throws -> SourceDiskReadAhead {
+        let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)\(path)"))
         let response = try #require(HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
             "Content-Range": "bytes 0-0/\(size)", "ETag": "\"pinned\"",
         ]))
         let representation = try #require(SourceDiskReadAhead.Representation(response: response, start: 0, end: 0))
         let cache = SourceDiskReadAhead(representation: representation, requestedBytes: budget,
-                                        headers: [:], diagnosticContext: nil, onReceive: { _ in })
+                                        headers: headers, diagnosticContext: context, onReceive: { _ in })
         return try #require(cache)
     }
 

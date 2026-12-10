@@ -7,9 +7,19 @@ public enum SourceNetworkDiagnostics {
     public struct Context: Sendable, Equatable {
         public let playbackID: UUID
         public let attemptID: UUID
-        public init(playbackID: UUID, attemptID: UUID) {
+        public let diskReadAheadDiagnostics: SourceDiskReadAheadDiagnostics?
+
+        public init(
+            playbackID: UUID, attemptID: UUID,
+            diskReadAheadDiagnostics: SourceDiskReadAheadDiagnostics? = nil
+        ) {
             self.playbackID = playbackID
             self.attemptID = attemptID
+            self.diskReadAheadDiagnostics = diskReadAheadDiagnostics
+        }
+
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.playbackID == rhs.playbackID && lhs.attemptID == rhs.attemptID
         }
     }
 

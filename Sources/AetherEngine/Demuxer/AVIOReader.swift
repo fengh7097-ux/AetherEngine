@@ -1922,6 +1922,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             && adoptedWarmSize == nil && position == 0 && winStart == 0 && !window.isEmpty
         winCond.unlock()
         guard canStart, let identity else {
+            diagnosticContext?.diskReadAheadDiagnostics?.recordState("representationUnavailable")
             EngineLog.emit("[SourceDiskReadAhead] unavailable: the opening HTTP response did not establish a seekable representation with a strong ETag", category: .demux)
             return
         }
@@ -1931,6 +1932,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             retentionID: sourceDiskReadAheadRetentionID, headers: openedHeaders, requestHeaders: requestHeaderStore,
             diagnosticContext: diagnosticContext, onReceive: { [weak self] in self?.addBytesFetched($0) }
         ) else {
+            diagnosticContext?.diskReadAheadDiagnostics?.recordState("diskUnavailable")
             EngineLog.emit("[SourceDiskReadAhead] unavailable: temporary disk budget or directory", category: .demux)
             return
         }
@@ -2671,6 +2673,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             if readDeadlinePassedOrAborted { readDeadlineFired = true }
             return FFmpegErr.eio
         case .gapUnavailable:
+            diagnosticContext?.diskReadAheadDiagnostics?.record("range_read_gap_expired offset=\(offset)")
             EngineLog.emit("[SourceDiskReadAhead] byte gap at \(offset) outlived foreground read budget",
                            category: .demux)
             return FFmpegErr.eio
