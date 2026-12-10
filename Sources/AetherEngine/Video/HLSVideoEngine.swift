@@ -1368,7 +1368,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
         forwardBufferSegments: Int? = nil,
         sessionCacheByteBudget: Int? = nil,
         sessionCacheHardLimitBytes: Int? = nil,
-        sessionCacheFreeReserveBytes: Int = 0
+        sessionCacheFreeReserveBytes: Int = 0,
+        sourceDiskReadAheadBytes: Int? = nil
     ) {
         self.sourceURL = url
         self.refusalBooksURL = refusalBooksURL ?? url
@@ -1391,6 +1392,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             .withSourceOpenPolicy(sourceOpenPolicy)
             .withUntaggedVideoColor(untaggedVideoColor)
             .withDiagnosticContext(diagnosticContext)
+            .withSourceDiskReadAhead(sourceDiskReadAheadBytes)
         let companionBaseProfile: DemuxerOpenProfile = companionAudioReader is HLSLiveIngestReader
             ? .liveHLSAudioIngest
             : baseOpenProfile
@@ -1674,6 +1676,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             .withSequentialOrigin(sequentialOrigin, declaredDuration: declaredDurationSeconds)
             .withHeldSourceConnection(heldSourceConnection)
             .withRequestHeaders(requestHeaders)
+            .withSourceDiskReadAhead(openProfile.sourceDiskReadAheadBytes)
     }
 
     /// `LoadOptions.sequentialOrigin` for this session. Gates the VOD readError revive
@@ -3254,6 +3257,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
     var sourceDiskReadAheadStatus: SourceDiskReadAheadStatus? {
         subsystemSnapshot().demuxer?.sourceDiskReadAheadStatus
     }
+
+    var sourceDiskTimelineDemuxer: Demuxer? { subsystemSnapshot().demuxer }
 
     var segmentCacheTotalBytes: Int { subsystemSnapshot().cache?.totalBytes ?? 0 }
     /// On-disk segment bytes (freshly stat-ed). Used by `aetherctl live --report-cache-bytes`.

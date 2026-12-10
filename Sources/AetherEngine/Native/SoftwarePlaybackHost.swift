@@ -179,6 +179,11 @@ final class SoftwarePlaybackHost {
         demuxer?.sourceDiskReadAheadStatus
     }
 
+    var sourceDiskTimelineInput: (demuxer: Demuxer, origin: Double)? {
+        guard let demuxer else { return nil }
+        return (demuxer, clockSessionZero)
+    }
+
     var demuxerBytesFetched: Int64? {
         demuxer?.avioBytesFetched
     }
@@ -1481,7 +1486,8 @@ final class SoftwarePlaybackHost {
         liveDVRByteBudget: Int? = nil,
         forwardBufferSegments: Int? = nil,
         packetCacheStorage: SoftwarePacketCacheStorage = .automatic,
-        sessionCacheByteBudget: Int? = nil
+        sessionCacheByteBudget: Int? = nil,
+        packetReadAheadEnabled: Bool = true
     ) async throws {
         if stopRequested {
             dem.markClosed()
@@ -1975,7 +1981,7 @@ final class SoftwarePlaybackHost {
         // SOURCE, and re-reading a file is a page-cache hit. Measured on a file:// session, the
         // cache wrote 14 MB of temporary chunks in 25 s (the source bitrate) for a seek that would
         // have cost nothing anyway.
-        if !isLive, dem.isSourceSeekable, !dem.readsSourceDirectly {
+        if packetReadAheadEnabled, !isLive, dem.isSourceSeekable, !dem.readsSourceDirectly {
             let video = SoftwarePacketReadAhead.Stream(index: videoStreamIndex,
                                                        numerator: vtb.num, denominator: vtb.den)
             let audio: SoftwarePacketReadAhead.Stream? = audioStreamIndex >= 0

@@ -589,6 +589,28 @@ extension AetherEngine {
             ?? nativeVideoSession?.sourceDiskReadAheadStatus
     }
 
+    /// Snapshot the container's index away from the main actor. The index may be sparse,
+    /// especially before the first seek. Report byte coverage independently in that case.
+    public func sourceDiskReadAheadTimeline() async -> SourceDiskReadAheadTimeline? {
+        guard sourceDiskReadAheadStatus != nil else { return nil }
+        let input: (demuxer: Demuxer, origin: Double)
+        if let software = softwareHost?.sourceDiskTimelineInput {
+            input = software
+        } else if let demuxer = nativeVideoSession?.sourceDiskTimelineDemuxer {
+            input = (demuxer, sourcePresentationOrigin)
+        } else {
+            return nil
+        }
+        let generation = loadGeneration
+        let timeline = await BlockingWork.detached(priority: .utility) {
+            input.demuxer.sourceDiskTimeline(origin: input.origin)
+        }.value
+        let currentDemuxer = softwareHost?.sourceDiskTimelineInput?.demuxer
+            ?? nativeVideoSession?.sourceDiskTimelineDemuxer
+        guard generation == loadGeneration, !Task.isCancelled, currentDemuxer === input.demuxer else { return nil }
+        return timeline
+    }
+
     /// Compressed resident bytes: software packet spool or native loopback segment cache.
     var cachedBytes: Int64? {
         if let bytes = softwareHost?.cachedVODBytes { return bytes }

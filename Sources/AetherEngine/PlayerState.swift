@@ -1272,6 +1272,9 @@ public struct LoadOptions: Sendable, Equatable {
     public var sessionCacheFreeReserveBytes: Int = 0
     /// Compressed-packet storage for seekable software VOD; automatic retains platform defaults.
     public var softwarePacketCacheStorage: SoftwarePacketCacheStorage = .automatic
+    /// Allows the independent post-demux VOD packet spool. Disable when only source-byte
+    /// read-ahead is wanted, including on origins that cannot build a disk window.
+    public var softwareVODPacketReadAheadEnabled: Bool = true
 
     /// Keep this session's segment cache after `stop()` and reuse it when the same source loads again
     /// (AE#1095). Built for the viewer who leaves to a detail page and presses Resume: the reopen
@@ -1518,6 +1521,7 @@ public struct LoadOptions: Sendable, Equatable {
         sessionCacheHardLimitBytes: Int? = nil,
         sessionCacheFreeReserveBytes: Int = 0,
         softwarePacketCacheStorage: SoftwarePacketCacheStorage = .automatic,
+        softwareVODPacketReadAheadEnabled: Bool = true,
         retainsSessionCacheAfterStop: Bool = false,
         progressiveSegmentDelivery: Bool = true,
         autoplay: Bool = true,
@@ -1604,6 +1608,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.sessionCacheHardLimitBytes = sessionCacheHardLimitBytes
         self.sessionCacheFreeReserveBytes = max(0, sessionCacheFreeReserveBytes)
         self.softwarePacketCacheStorage = softwarePacketCacheStorage
+        self.softwareVODPacketReadAheadEnabled = softwareVODPacketReadAheadEnabled
         self.retainsSessionCacheAfterStop = retainsSessionCacheAfterStop
         self.progressiveSegmentDelivery = progressiveSegmentDelivery
         self.autoplay = autoplay

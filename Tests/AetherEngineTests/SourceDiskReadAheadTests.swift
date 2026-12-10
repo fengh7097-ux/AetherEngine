@@ -4,6 +4,136 @@ import Testing
 
 @Suite("Raw HTTP disk read-ahead", .offCooperativePool, .timeLimit(.minutes(2)))
 struct SourceDiskReadAheadTests {
+    @Test("Four ranges overlap, and out-of-order disk coverage leaves the first gap visible")
+    func parallelRangesLeaveGapUntilEarlierBytesArrive() async throws {
+        let block = 8 << 20
+        let firstBlock = 1 << 20
+        let budget = firstBlock + 3 * block
+        let bytes = Data(repeating: 0x39, count: budget + block)
+        let first = ProbeTestGate()
+        let rest = ProbeTestGate()
+        let origin = try ProbeHTTPTestOrigin(data: bytes, response: { request, _ in
+            if request.range?.hasPrefix("bytes=0-") == true { first.wait() }
+            else { rest.wait() }
+            return Self.pinnedResponse(to: request, bytes: bytes)
+        })
+        defer { first.open(); rest.open(); origin.stop() }
+        let cache = try Self.makeCache(origin, size: bytes.count, budget: budget)
+        defer { cache.close() }
+        cache.start(offset: 0, seed: Data())
+
+        try await waitFor { (first.entered && origin.requests.count >= 4) || cache.status == nil }
+        let downloading = try #require(cache.status)
+        #expect(first.entered)
+        #expect(downloading.activeRequests == 4)
+        #expect(downloading.residentBytes == 0)
+        #expect(downloading.cachedByteRanges.isEmpty)
+
+        rest.open()
+        try await waitFor { cache.status?.residentBytes == Int64(3 * block) || cache.status == nil }
+        let withGap = try #require(cache.status)
+        #expect(withGap.activeRequests == 1)
+        #expect(withGap.aheadBytes == 0)
+        #expect(withGap.cachedByteRanges == [Int64(firstBlock)..<Int64(budget)])
+
+        first.open()
+        try await waitFor { cache.status?.aheadBytes == Int64(budget) || cache.status == nil }
+        let filled = try #require(cache.status)
+        #expect(filled.activeRequests == 0)
+        #expect(filled.residentBytes == Int64(budget))
+        #expect(filled.cachedByteRanges == [0..<Int64(budget)])
+        #expect(origin.requests.count == 4)
+    }
+
+    @Test("A cold seek cancels the old request and honors the shared one-request limit")
+    func coldSeekPreemptsWorkerWithoutExceedingOriginLimit() async throws {
+        let budget = 32 << 20
+        let destination = 40 << 20
+        var media = Data(repeating: 0x39, count: 48 << 20)
+        media[destination] = 0x62
+        let bytes = media
+        let stale = ProbeTestGate()
+        let origin = try ProbeHTTPTestOrigin(data: bytes, response: { request, _ in
+            if request.range?.hasPrefix("bytes=0-") == true { stale.wait() }
+            return Self.pinnedResponse(to: request, bytes: bytes)
+        })
+        defer { stale.open(); origin.stop() }
+        let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)/movie"))
+        let limiter = OriginRequestBudget.shared
+        limiter.setHostLimit(1, for: url)
+        defer { limiter.setHostLimit(nil, for: url) }
+        let cache = try Self.makeCache(origin, size: bytes.count, budget: budget)
+        defer { cache.close() }
+        cache.start(offset: 0, seed: Data())
+        try await waitFor { stale.entered || cache.status == nil }
+        #expect(cache.status?.activeRequests == 1)
+
+        cache.move(to: Int64(destination))
+        try await waitFor { cache.status?.aheadBytes == Int64(bytes.count - destination) || cache.status == nil }
+        let snapshot = try #require(cache.status)
+        #expect(snapshot.cachedByteRanges == [Int64(destination)..<Int64(bytes.count)])
+        var byte: UInt8 = 0
+        guard case .bytes(1) = cache.read(into: &byte, size: 1, offset: Int64(destination), interrupted: { false }) else {
+            Issue.record("The prioritized seek could not read its first byte")
+            return
+        }
+        #expect(byte == 0x62)
+        #expect(limiter.snapshot(for: url)?.peakInflight == 1)
+        #expect(!stale.isOpen)
+    }
+
+    @Test("A matching ETag does not hide a mismatched out-of-order range boundary")
+    func rejectsMismatchedParallelOverlap() async throws {
+        let firstBlock = 1 << 20
+        let secondBlock = 8 << 20
+        let size = firstBlock + secondBlock
+        let bytes = Data(repeating: 0x39, count: size)
+        var changed = bytes
+        changed[firstBlock - 1] = 0x62
+        let changedBoundary = changed
+        let first = ProbeTestGate()
+        let origin = try ProbeHTTPTestOrigin(data: bytes, response: { request, _ in
+            if request.range?.hasPrefix("bytes=0-") == true {
+                first.wait()
+                return Self.pinnedResponse(to: request, bytes: bytes)
+            }
+            return Self.pinnedResponse(to: request, bytes: changedBoundary)
+        })
+        defer { first.open(); origin.stop() }
+        let cache = try Self.makeCache(origin, size: size, budget: size)
+        defer { cache.close() }
+        cache.start(offset: 0, seed: Data())
+        try await waitFor { (first.entered && cache.status?.residentBytes == Int64(secondBlock)) || cache.status == nil }
+        #expect(cache.status?.cachedByteRanges == [Int64(firstBlock)..<Int64(size)])
+        first.open()
+        try await waitFor { cache.status == nil || cache.status?.aheadBytes == Int64(size) }
+        var byte: UInt8 = 0
+        guard case .representationChanged = cache.read(into: &byte, size: 1, offset: 0, interrupted: { false }) else {
+            Issue.record("A mismatched join must reject the pinned representation")
+            return
+        }
+    }
+
+    private static func makeCache(_ origin: ProbeHTTPTestOrigin, size: Int, budget: Int) throws -> SourceDiskReadAhead {
+        let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)/movie"))
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+            "Content-Range": "bytes 0-0/\(size)", "ETag": "\"pinned\"",
+        ]))
+        let representation = try #require(SourceDiskReadAhead.Representation(response: response, start: 0, end: 0))
+        return try #require(SourceDiskReadAhead(representation: representation, requestedBytes: budget,
+                                                headers: [:], diagnosticContext: nil, onReceive: { _ in }))
+    }
+
+    private static func pinnedResponse(to request: ProbeHTTPTestOrigin.Request, bytes: Data) -> Data? {
+        guard let range = request.range, range.hasPrefix("bytes="),
+              let span = ContentRange("bytes \(range.dropFirst(6))/\(bytes.count)") else { return nil }
+        let headers = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(span.start)-\(span.end)/\(bytes.count)\r\n"
+            + "Content-Length: \(span.length)\r\nETag: \"pinned\"\r\nConnection: close\r\n\r\n"
+        var response = Data(headers.utf8)
+        response.append(bytes[Int(span.start)..<Int(span.end + 1)])
+        return response
+    }
+
     @Test("The disk window fills without demux reads and refills at a cold seek")
     func fillsWhileIdleAndSeeks() async throws {
         let origin = try #require(RangeFilesOrigin())

@@ -1075,7 +1075,8 @@ extension AetherEngine {
             forwardBufferSegments: forwardBufferSegmentsForSession(loadedOptions.forwardBufferSegments),
             sessionCacheByteBudget: loadedOptions.sessionCacheByteBudget,
             sessionCacheHardLimitBytes: loadedOptions.sessionCacheHardLimitBytes,
-            sessionCacheFreeReserveBytes: loadedOptions.sessionCacheFreeReserveBytes
+            sessionCacheFreeReserveBytes: loadedOptions.sessionCacheFreeReserveBytes,
+            sourceDiskReadAheadBytes: loadedOptions.sourceDiskReadAheadBytes
         )
         sessionCacheStatusToken &+= 1
         let cacheStatusToken = sessionCacheStatusToken
@@ -2506,6 +2507,7 @@ extension AetherEngine {
         host.liveFastJoin = loadedOptions.liveFastJoin
         let sessionCacheByteBudget = loadedOptions.sessionCacheByteBudget
         let packetCacheStorage = loadedOptions.softwarePacketCacheStorage
+        let packetReadAheadEnabled = loadedOptions.softwareVODPacketReadAheadEnabled
         let dvrRetention = loadedOptions.softwareDVRRetention
         let liveDVRByteBudget = loadedOptions.liveDVRByteBudget
         let handedOffDemuxer = unconsumedDemuxer
@@ -2531,7 +2533,8 @@ extension AetherEngine {
                     liveDVRByteBudget: liveDVRByteBudget,
                     forwardBufferSegments: forwardBufferSegments,
                     packetCacheStorage: packetCacheStorage,
-                    sessionCacheByteBudget: sessionCacheByteBudget
+                    sessionCacheByteBudget: sessionCacheByteBudget,
+                    packetReadAheadEnabled: packetReadAheadEnabled
                 )
             }.value
             if loadGeneration != generation {

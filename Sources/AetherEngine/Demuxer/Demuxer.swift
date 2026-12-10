@@ -3023,6 +3023,24 @@ public final class Demuxer: @unchecked Sendable {
     func indexedKeyframeEntries(streamIndex: Int32) -> [(pts: Int64, pos: Int64)] {
         accessLock.lock()
         defer { accessLock.unlock() }
+        return indexedKeyframeEntriesLocked(streamIndex: streamIndex)
+    }
+
+    func sourceDiskTimeline(origin: Double) -> SourceDiskReadAheadTimeline? {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard let ctx = formatContext, videoStreamIndex >= 0,
+              videoStreamIndex < Int32(ctx.pointee.nb_streams),
+              let stream = ctx.pointee.streams[Int(videoStreamIndex)] else { return nil }
+        let timeBase = stream.pointee.time_base
+        guard timeBase.den > 0 else { return nil }
+        return SourceDiskReadAheadTimeline(
+            entries: indexedKeyframeEntriesLocked(streamIndex: videoStreamIndex),
+            secondsPerTick: Double(timeBase.num) / Double(timeBase.den), origin: origin
+        )
+    }
+
+    private func indexedKeyframeEntriesLocked(streamIndex: Int32) -> [(pts: Int64, pos: Int64)] {
         let compositionOffset = compositionRepair?.decodeTimestampOffset
         guard let ctx = formatContext,
               streamIndex >= 0,

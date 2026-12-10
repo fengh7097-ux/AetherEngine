@@ -1938,7 +1938,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             cache.start(offset: 0, seed: Data())
             return
         }
-        // Seed a bounded prefix from this exact response, then hand the URL to one download worker.
+        // Seed a bounded prefix from this exact response before scheduling further ranges.
         // Unvalidated tail/head spans must not be returned by a later fallback.
         let count = min(window.count, requested, 256 << 10)
         let seed = Data(window.prefix(count))
@@ -2439,21 +2439,25 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// a `avformat_seek_file` that degrades into a linear scan when MKV Cues
     /// index is missing or past EOF (tens of minutes on remote sources).
     private var readDeadline = Date.distantFuture
-    private var isPastReadDeadline: Bool { Date() >= readDeadline }
+    private var readShouldAbort: (@Sendable () -> Bool)?
     /// Set when a read returned early due to deadline. `seekBounded` uses this
     /// since matroska may still return success with a partial index after abort.
     private(set) var readDeadlineFired = false
 
-    /// Contract: `readDeadline`/`readDeadlineFired` are demux-thread-only. The
-    /// still-extraction (FrameExtractor) reader satisfies this because it runs on one
-    /// serial decode queue and `avioPrefetch:false` means no background prefetch thread
-    /// touches them. A future profile that re-enables prefetch on a deadline-armed
-    /// reader would need these guarded.
+    /// The demux thread or native asset's serial read queue owns the deadline and its state.
     func beginReadDeadline(secondsFromNow seconds: TimeInterval) {
+        beginReadDeadline(secondsFromNow: seconds, shouldAbort: nil)
+    }
+
+    func beginReadDeadline(secondsFromNow seconds: TimeInterval, shouldAbort: (@Sendable () -> Bool)?) {
         readDeadlineFired = false
         readDeadline = Date(timeIntervalSinceNow: seconds)
-        // Wake a read already parked in the forward-wait so it re-evaluates
-        // against the new deadline instead of sleeping the full stall window.
+        readShouldAbort = shouldAbort
+        signalReadWaiters()
+    }
+
+    /// The AVFoundation delegate calls this after cancelling a pending seek or read.
+    func signalReadWaiters() {
         winCond.lock()
         winCond.broadcast()
         winCond.unlock()
@@ -2461,6 +2465,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
     func endReadDeadline() {
         readDeadline = .distantFuture
+        readShouldAbort = nil
     }
 
     private var readByteBudget = ReadByteBudget()
@@ -2468,8 +2473,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     func beginReadByteBudget(_ bytes: Int64) { readByteBudget.begin(bytes) }
     func endReadByteBudget() { readByteBudget.end() }
 
-    /// Deadline expired; latches `readDeadlineFired` at the check sites.
-    private var readDeadlinePassedOrAborted: Bool { isPastReadDeadline }
+    private var readDeadlinePassedOrAborted: Bool {
+        Date() >= readDeadline || readShouldAbort?() == true
+    }
 
     // Streaming task/session held so teardown can cancel and unblock streamDownloadSync.
     var streamingSession: URLSession?
@@ -3245,7 +3251,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 diag.recordStallWait(ms: msSince(waitStart), signaled: signaled)
                 // Check deadline before stall handling to avoid misrouting a
                 // deadline wake as a socket stall (which would reconnect).
-                if isPastReadDeadline { continue }
+                if readDeadlinePassedOrAborted { continue }
                 if !signaled {
                     if recordReconnectAndShouldGiveUp() {
                         EngineLog.emit("[AVIOReader] \(label) stall gave up at offset \(frontier) (\(unproductiveReconnects) unproductive)\(isLive ? " [live source lost]" : "")", category: .demux)
@@ -5740,7 +5746,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             } catch {
                 // Superseded / closed / past the read deadline: this read is disposable,
                 // bail at once instead of retrying into the abort (issue #27).
-                if isClosed || isPastReadDeadline { return nil }
+                if isClosed || readDeadlinePassedOrAborted { return nil }
                 lastError = error
                 if attempt < chunkMaxRetries - 1 {
                     Thread.sleep(forTimeInterval: Double(1 << attempt) * 0.5)
