@@ -1,0 +1,17 @@
+name: Disk read-ahead checks
+on:
+  push:
+    branches: [codex/verify-parallel-disk-read]
+permissions:
+  contents: read
+jobs:
+  source-cache:
+    runs-on: xcode-27
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Test disk ranges, index projection and AVFoundation bridge
+        run: xcrun swift test --filter 'SourceDiskReadAhead|NativeHTTPPlaybackAsset'
+
