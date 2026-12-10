@@ -82,11 +82,12 @@ struct SourceDiskReadAheadTests {
         #expect(!stale.isOpen)
     }
 
-    @Test("A failed next range leaves the current window readable until the missing bytes are refilled")
-    func failedNextRangeKeepsResidentBytes() async throws {
+    @Test("A failed next range leaves the current window readable until the missing bytes are refilled",
+          arguments: [0, 1, 2])
+    func failedNextRangeKeepsResidentBytes(seeksDuringRepair: Int) async throws {
         let first = 1 << 20
         let budget = first + (8 << 20)
-        let bytes = Data(repeating: 0x58, count: budget + first)
+        let bytes = Data(repeating: 0x58, count: budget)
         let fail = ProbeTestGate()
         let repair = ProbeTestGate()
         let attempts = ProbeTestBox(0)
@@ -121,11 +122,47 @@ struct SourceDiskReadAheadTests {
         }
         #expect(byte == 0x58)
 
+        var endCursor: Int64 = 1
+        if seeksDuringRepair > 0 {
+            endCursor = Int64(2 * first)
+            cache.move(to: endCursor)
+        }
+        if seeksDuringRepair == 2 {
+            endCursor = 1
+            cache.move(to: endCursor)
+        }
         repair.open()
-        try await waitFor { cache.status?.aheadBytes == Int64(budget - 1) || cache.status == nil }
+        try await waitFor { cache.status?.aheadBytes == Int64(budget) - endCursor || cache.status == nil }
+        #expect(cache.status?.isRecovering == false)
         #expect(cache.status?.cachedByteRanges == [0..<Int64(budget)])
         let starts = origin.requests.compactMap(\.range)
         #expect(starts.filter { $0.hasPrefix("bytes=0-") }.count == 1)
+    }
+
+    @Test("A paused cache resumes filling after its initial retry burst")
+    func resumesAfterTransientOriginCooldown() async throws {
+        let block = 1 << 20
+        let bytes = Data(repeating: 0x34, count: 2 * block)
+        let attempts = ProbeTestBox(0)
+        let origin = try ProbeHTTPTestOrigin(data: bytes, response: { request, _ in
+            if request.range?.hasPrefix("bytes=0-") == false {
+                var attempt = 0
+                attempts.update { $0 += 1; attempt = $0 }
+                if attempt <= 4 {
+                    return Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                }
+            }
+            return Self.pinnedResponse(to: request, bytes: bytes)
+        })
+        defer { origin.stop() }
+        let cache = try Self.makeCache(origin, size: bytes.count, budget: bytes.count)
+        defer { cache.close() }
+        cache.start(offset: 0, seed: Data())
+        try await waitFor { attempts.value >= 4 || cache.status == nil }
+        #expect(cache.status?.aheadBytes == Int64(block))
+        try await waitFor { cache.status?.aheadBytes == Int64(bytes.count) || cache.status == nil }
+        #expect(cache.status?.isRecovering == false)
+        #expect(attempts.value == 5)
     }
 
     @Test("A short 206 keeps its validated prefix and resumes from the first missing byte")
@@ -243,7 +280,7 @@ struct SourceDiskReadAheadTests {
         ]))
         let representation = try #require(SourceDiskReadAhead.Representation(response: response, start: 0, end: 0))
         let cache = SourceDiskReadAhead(representation: representation, requestedBytes: budget,
-                                        headers: { [:] }, diagnosticContext: nil, onReceive: { _ in })
+                                        headers: [:], diagnosticContext: nil, onReceive: { _ in })
         return try #require(cache)
     }
 
@@ -347,6 +384,58 @@ struct SourceDiskReadAheadTests {
         #expect(source.requests(to: "/resolve").dropFirst(resolves).allSatisfy { $0.headers["if-match"] == nil })
         #expect(cdn.requests.dropFirst(cdnRequests).allSatisfy { $0.headers["if-match"] == "\"pinned\"" })
         #expect(reader.sourceDiskReadAheadStatus != nil)
+    }
+
+    @Test("A source credential refusal rotates request headers without tearing down disk reads")
+    func rotatesSourceHeaderRevision() async throws {
+        let origin = try #require(RangeFilesOrigin())
+        defer { origin.stop() }
+        origin.serve("/file", Data(repeating: 0x42, count: 6 << 20), etag: "\"pinned\"")
+        let url = try #require(URL(string: origin.baseURL + "/file"))
+        let headerStore = RequestHeaderStore(["Authorization": "Bearer old-fixture"])
+        let refusals = ProbeTestBox<[Int]>([])
+        headerStore.onCredentialRefusal = { [weak headerStore] status in
+            refusals.update { $0.append(status) }
+            headerStore?.replace(["Authorization": "Bearer new-fixture"])
+        }
+        let reader = AVIOReader(url: url, requestHeaderStore: headerStore, sourceDiskReadAheadBytes: 1 << 20)
+        defer { reader.markClosed(); reader.close() }
+        try reader.open()
+        try await waitFor { reader.sourceDiskReadAheadStatus?.aheadBytes == (1 << 20) }
+
+        origin.replyNext("/file", statuses: [401])
+        #expect(reader.seek(offset: 4 << 20, whence: 0) == 4 << 20)
+        var byte: UInt8 = 0
+        #expect(reader.read(into: &byte, size: 1) == 1)
+        #expect(byte == 0x42)
+        #expect(refusals.value == [401])
+        #expect(origin.requests.contains { $0.headers["authorization"] == "Bearer new-fixture" })
+        #expect(reader.sourceDiskReadAheadStatus != nil)
+    }
+
+    @Test("A refreshed URL with an unverified resource identity is never spliced into the old cache")
+    func rejectsDifferentResolvedURL() async throws {
+        let source = try #require(CannedHTTPOrigin())
+        let first = try #require(RangeFilesOrigin())
+        let second = try #require(RangeFilesOrigin())
+        defer { source.stop(); first.stop(); second.stop() }
+        first.serve("/movie", Data(repeating: 0x42, count: 6 << 20), etag: "\"duplicated-tag\"")
+        second.serve("/movie", Data(repeating: 0x34, count: 6 << 20), etag: "\"duplicated-tag\"")
+        source.route("/resolve", .redirect(to: first.baseURL + "/movie"))
+        let url = try #require(URL(string: source.baseURL + "/resolve"))
+        let reader = AVIOReader(url: url, sourceDiskReadAheadBytes: 1 << 20)
+        defer { reader.markClosed(); reader.close() }
+        try reader.open()
+        try await waitFor { reader.sourceDiskReadAheadStatus?.aheadBytes == (1 << 20) }
+
+        source.route("/resolve", .redirect(to: second.baseURL + "/movie"))
+        first.replyNext("/movie", statuses: [403])
+        #expect(reader.seek(offset: 4 << 20, whence: 0) == 4 << 20)
+        var byte: UInt8 = 0
+        #expect(reader.read(into: &byte, size: 1) < 0)
+        #expect(reader.sourceRepresentationNeedsReload)
+        #expect(!second.requests.isEmpty)
+        #expect(second.requests.allSatisfy { $0.headers["if-match"] == nil })
     }
 
     @Test("Returning to an offset whose request was cancelled leaves disk prefetch active")

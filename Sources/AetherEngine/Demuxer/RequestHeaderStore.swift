@@ -51,6 +51,10 @@ final class RequestHeaderStore: @unchecked Sendable {
         lock.withLock { revisionValue }
     }
 
+    func snapshot() -> (headers: [String: String], revision: UInt64) {
+        lock.withLock { (value, revisionValue) }
+    }
+
     func replace(_ headers: [String: String]) {
         lock.withLock {
             value = headers
