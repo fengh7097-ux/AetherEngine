@@ -37,11 +37,11 @@ struct SourceDiskReadAheadTests {
         let bytes = Data(repeating: 0x39, count: firstBlock + 4 * block)
         let second = ProbeTestGate()
         let other = ProbeTestGate()
-        let origin = try ProbeHTTPTestOrigin(data: bytes) { request, _ in
+        let origin = try ProbeHTTPTestOrigin(data: bytes, response: { request, _ in
             if request.range?.hasPrefix("bytes=\(firstBlock - 256)-") == true { second.wait() }
             else { other.wait() }
             return Self.pinnedResponse(to: request, bytes: bytes)
-        }
+        })
         defer { second.open(); other.open(); origin.stop() }
         let cache = try Self.makeCache(origin, size: bytes.count, budget: bytes.count)
         defer { cache.close() }
@@ -73,12 +73,12 @@ struct SourceDiskReadAheadTests {
     func reportsRefusedRangeWithoutSourceSecrets() async throws {
         let firstBlock = 1 << 20
         let bytes = Data(repeating: 0x65, count: 2 * firstBlock)
-        let origin = try ProbeHTTPTestOrigin(data: bytes) { request, _ in
+        let origin = try ProbeHTTPTestOrigin(data: bytes, response: { request, _ in
             if request.range?.hasPrefix("bytes=0-") == true {
                 return Self.pinnedResponse(to: request, bytes: bytes)
             }
             return Data("HTTP/1.1 502 Bad Gateway\r\nRetry-After: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
-        }
+        })
         defer { origin.stop() }
         let diagnostics = SourceDiskReadAheadDiagnostics()
         let cache = try Self.makeCache(
