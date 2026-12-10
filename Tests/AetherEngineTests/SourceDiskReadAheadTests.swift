@@ -120,8 +120,9 @@ struct SourceDiskReadAheadTests {
             "Content-Range": "bytes 0-0/\(size)", "ETag": "\"pinned\"",
         ]))
         let representation = try #require(SourceDiskReadAhead.Representation(response: response, start: 0, end: 0))
-        return try #require(SourceDiskReadAhead(representation: representation, requestedBytes: budget,
-                                                headers: [:], diagnosticContext: nil, onReceive: { _ in }))
+        let cache = SourceDiskReadAhead(representation: representation, requestedBytes: budget,
+                                        headers: [:], diagnosticContext: nil, onReceive: { _ in })
+        return try #require(cache)
     }
 
     private static func pinnedResponse(to request: ProbeHTTPTestOrigin.Request, bytes: Data) -> Data? {
