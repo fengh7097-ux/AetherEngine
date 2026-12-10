@@ -82,6 +82,91 @@ struct SourceDiskReadAheadTests {
         #expect(!stale.isOpen)
     }
 
+    @Test("A failed next range leaves the current window readable until the missing bytes are refilled")
+    func failedNextRangeKeepsResidentBytes() async throws {
+        let first = 1 << 20
+        let budget = first + (8 << 20)
+        let bytes = Data(repeating: 0x58, count: budget + first)
+        let fail = ProbeTestGate()
+        let repair = ProbeTestGate()
+        let attempts = ProbeTestBox(0)
+        let origin = try ProbeHTTPTestOrigin(data: bytes, response: { request, _ in
+            if request.range?.hasPrefix("bytes=0-") == true {
+                return Self.pinnedResponse(to: request, bytes: bytes)
+            }
+            var attempt = 0
+            attempts.update { $0 += 1; attempt = $0 }
+            if attempt == 1 {
+                fail.wait()
+                return Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            }
+            repair.wait()
+            return Self.pinnedResponse(to: request, bytes: bytes)
+        })
+        defer { fail.open(); repair.open(); origin.stop() }
+        let cache = try Self.makeCache(origin, size: bytes.count, budget: budget)
+        defer { cache.close() }
+        cache.start(offset: 0, seed: Data())
+
+        try await waitFor { fail.entered && cache.status?.aheadBytes == Int64(first) }
+        fail.open()
+        try await waitFor { repair.entered || cache.status == nil }
+        let duringRetry = try #require(cache.status, "A single failed Range must not close the original-byte store")
+        #expect(duringRetry.aheadBytes == Int64(first))
+        #expect(duringRetry.cachedByteRanges == [0..<Int64(first)])
+        var byte: UInt8 = 0
+        guard case .bytes(1) = cache.read(into: &byte, size: 1, offset: 0, interrupted: { false }) else {
+            Issue.record("Verified bytes became unreadable while a later gap was being retried")
+            return
+        }
+        #expect(byte == 0x58)
+
+        repair.open()
+        try await waitFor { cache.status?.aheadBytes == Int64(budget - 1) || cache.status == nil }
+        #expect(cache.status?.cachedByteRanges == [0..<Int64(budget)])
+        let starts = origin.requests.compactMap(\.range)
+        #expect(starts.filter { $0.hasPrefix("bytes=0-") }.count == 1)
+    }
+
+    @Test("The disk budget rolls across sequential playback and refills while consumption is paused")
+    func rollingWindowReusesConsumedSpace() async throws {
+        let megabyte = 1 << 20
+        let budget = 2 * megabyte
+        var fixture = Data()
+        for number in 0..<12 { fixture.append(Data(repeating: UInt8(number), count: megabyte)) }
+        let bytes = fixture
+        let origin = try ProbeHTTPTestOrigin(data: bytes, response: { request, _ in
+            Self.pinnedResponse(to: request, bytes: bytes)
+        })
+        defer { origin.stop() }
+        let cache = try Self.makeCache(origin, size: bytes.count, budget: budget)
+        defer { cache.close() }
+        cache.start(offset: 0, seed: Data())
+        try await waitFor { cache.status?.aheadBytes == Int64(budget) || cache.status == nil }
+
+        var position = 0
+        var buffer = Data(count: megabyte)
+        while position < 8 * megabyte {
+            let result = buffer.withUnsafeMutableBytes { storage in
+                cache.read(into: storage.bindMemory(to: UInt8.self).baseAddress!, size: Int32(megabyte),
+                           offset: Int64(position), interrupted: { false })
+            }
+            guard case .bytes(let count) = result, count > 0 else {
+                Issue.record("The rolling cache went away during sequential reads")
+                return
+            }
+            #expect(buffer[0] == UInt8(position / megabyte))
+            position += Int(count)
+            if position.isMultiple(of: budget) {
+                // No further demux reads while waiting for the new forward window to fill.
+                try await waitFor { cache.status?.aheadBytes == Int64(budget) || cache.status == nil }
+                let snapshot = try #require(cache.status)
+                #expect(snapshot.residentBytes <= Int64(budget))
+                #expect(snapshot.cachedByteRanges == [Int64(position)..<Int64(position + budget)])
+            }
+        }
+    }
+
     @Test("A matching ETag does not hide a mismatched out-of-order range boundary")
     func rejectsMismatchedParallelOverlap() async throws {
         let firstBlock = 1 << 20
