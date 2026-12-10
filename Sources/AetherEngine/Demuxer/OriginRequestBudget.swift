@@ -19,13 +19,12 @@ import Foundation
 /// immediately and only tallies, so a healthy origin sees exactly the behaviour it saw before this
 /// existed. A limit arrives one of two ways: the host names it (`LoadOptions.maxConcurrentSourceRequests`),
 /// or the origin does, by answering 429/503/509, after which the budget halves from the concurrency
-/// it had actually reached. There is no automatic increase: an origin that has metered us once is
-/// treated as metering for the rest of the process, which costs some parallelism and no correctness.
+/// it had actually reached. Validated disk ranges can regain one slot at a time after a quiet
+/// period, up to their own configured ceiling. Other readers do not raise a learned limit.
 /// A refusal also arms a request-rate pacer for that origin. It is deliberately learned rather than
 /// host-configured: the measured CDN served eight parallel 32 MB reads but first refused a run of
 /// 256 KB reads after 36 requests in 10 seconds, so concurrency and request rate are separate limits.
-/// Sixty seconds without another refusal disarms pacing; the learned concurrency ceiling remains
-/// because its recovery policy belongs to the existing budget.
+/// Sixty seconds without another refusal disarms pacing after any server-requested quiet period.
 ///
 /// A redirect chain is ONE origin here (#388). A metered source is routinely a portal that 302s to
 /// the host serving the bytes, and the host loading it can only name the portal: keeping a separate
@@ -51,6 +50,7 @@ final class OriginRequestBudget: @unchecked Sendable {
     private static let firstQuietPeriod: TimeInterval = 2
     private static let maximumQuietPeriod: TimeInterval = 15
     private static let quietSecondsToDisarm: TimeInterval = 60
+    private static let diskRecoveryStepSeconds: TimeInterval = 10
     /// Longest single wait a paced caller takes before re-reading the books. Only an injected clock
     /// needs this to be shorter than the whole debt: a clock that moves without the wall clock
     /// cannot shorten a wait that has already been entered.
@@ -270,6 +270,7 @@ final class OriginRequestBudget: @unchecked Sendable {
         var learnedLimit: Int?
         var refusals = 0
         var lastRefusalAt: DispatchTime?
+        var lastDiskRecoveryStepAt: DispatchTime?
         /// nil `quietUntil` means the request-rate pacer is inert. The bucket remains untouched
         /// until the first refusal so an unmetered origin keeps its old request shape exactly.
         var tokens = 0.0
@@ -363,6 +364,9 @@ final class OriginRequestBudget: @unchecked Sendable {
             if let theirs = joining.lastRefusalAt {
                 merged.lastRefusalAt = merged.lastRefusalAt.map { max($0, theirs) } ?? theirs
             }
+            if let theirs = joining.lastDiskRecoveryStepAt {
+                merged.lastDiskRecoveryStepAt = merged.lastDiskRecoveryStepAt.map { max($0, theirs) } ?? theirs
+            }
             if let theirQuiet = joining.quietUntil {
                 if let ourQuiet = merged.quietUntil {
                     merged.tokens = min(merged.tokens, joining.tokens)
@@ -426,7 +430,7 @@ final class OriginRequestBudget: @unchecked Sendable {
     }
 
     private func disarmPacerIfQuietLocked(_ state: inout OriginState, at instant: DispatchTime) {
-        guard state.quietUntil != nil, let refusedAt = state.lastRefusalAt,
+        guard let quietUntil = state.quietUntil, instant >= quietUntil, let refusedAt = state.lastRefusalAt,
               Self.elapsedSeconds(from: refusedAt, to: instant) >= Self.quietSecondsToDisarm
         else { return }
         disarmPacerLocked(&state)
@@ -1020,6 +1024,34 @@ final class OriginRequestBudget: @unchecked Sendable {
                 category: .demux)
         }
         return limitNow
+    }
+
+    /// Only complete ranges that passed the source-byte cache's resource checks call this.
+    func noteSuccessfulDiskRange(for url: URL, maximumConcurrent: Int) {
+        guard let raw = Self.originKey(for: url) else { return }
+        let instant = now()
+        lock.lock()
+        let key = headLocked(raw)
+        guard var state = origins[key], state.hostLimit == nil,
+              let limit = state.learnedLimit, limit < maximumConcurrent,
+              let lastRefusal = state.lastRefusalAt,
+              Self.elapsedSeconds(from: lastRefusal, to: instant) >= Self.quietSecondsToDisarm,
+              state.quietUntil.map({ instant >= $0 }) ?? true,
+              state.lastDiskRecoveryStepAt.map({
+                  Self.elapsedSeconds(from: $0, to: instant) >= Self.diskRecoveryStepSeconds
+              }) ?? true
+        else { lock.unlock(); return }
+        disarmPacerIfQuietLocked(&state, at: instant)
+        let next = limit + 1
+        state.learnedLimit = next
+        state.limit = next
+        state.lastDiskRecoveryStepAt = instant
+        origins[key] = state
+        let woken = tryGrantWaitersLocked()
+        lock.unlock()
+        for waiter in woken { waiter.signal() }
+        EngineLog.emit("[OriginBudget] concurrency budget recovered after a validated disk range: \(limit) -> \(next)",
+                       category: .demux)
     }
 
     /// Record that a refusal happened while fetching this source, WITHOUT touching the concurrency

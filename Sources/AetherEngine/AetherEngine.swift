@@ -4636,6 +4636,10 @@ public final class AetherEngine: ObservableObject {
     var heldPictureRelease: AnyCancellable?
     weak var heldPictureView: (any HeldStillSurface)?
     weak var boundStillView: AetherStillView?
+    #if os(iOS)
+    weak var foregroundRecoveryStillView: AetherStillView?
+    var foregroundRecoveryFrame: (buffer: CVPixelBuffer, isHDR: Bool)?
+    #endif
     /// Why the last hold showed nothing, for the log and the tests that pin it.
     var heldPictureLastSkip: String?
     var heldPictureToken = 0
@@ -8432,6 +8436,9 @@ public final class AetherEngine: ObservableObject {
 
     public func stop(resetDisplayCriteria: Bool = true, finalTeardown: Bool? = nil) {
         cancelPendingAudioSelection()
+        #if os(iOS)
+        clearForegroundRecoveryPicture()
+        #endif
         releaseHeldPicture(reason: "stop")
         releaseOutgoingPicture(reason: "stop")
         nextLoadRequestsInPlaceItemHandover = false

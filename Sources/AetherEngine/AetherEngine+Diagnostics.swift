@@ -562,6 +562,21 @@ extension AetherEngine {
                               native: nativeVideoSession?.demuxerBytesFetched)
     }
 
+    /// Bytes received from a remote file or playlist. Excludes loopback traffic
+    /// from the engine to AVPlayer and excludes local file reads.
+    public var httpSourceBytesReceived: Int64? {
+        guard !isCustomSource, let scheme = loadedURL?.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else { return nil }
+        switch videoRoute {
+        case .software, .loopback:
+            return softwareHost?.demuxerBytesFetched ?? nativeVideoSession?.demuxerBytesFetched
+        case .remoteBypass:
+            return liveTelemetry?.networkTransferredBytes
+        case .none, .audio:
+            return nil
+        }
+    }
+
     /// AE#514: the played-media ledger of whichever path owns the pump, same precedence as the byte
     /// counter above. nil before a pipeline exists and on the paths with no pump to feed one.
     var playedMediaLedger: PlayedMediaLedger? {

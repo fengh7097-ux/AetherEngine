@@ -4,6 +4,46 @@ import Combine
 
 extension AetherEngine {
 
+    #if os(iOS)
+    /// A separate surface so replacing the decoder's layer cannot remove this picture.
+    public func bindForegroundRecoveryStill(_ view: AetherStillView) {
+        clearForegroundRecoveryPicture()
+        foregroundRecoveryStillView = view
+    }
+
+    public func showForegroundRecoveryPicture() -> Bool {
+        guard let frame = foregroundRecoveryFrame, let view = foregroundRecoveryStillView else { return false }
+        foregroundRecoveryFrame = nil
+        view.videoGravity = effectiveVideoGravity
+        return view.showStill(frame.buffer, gravity: view.videoGravity, isHDR: frame.isHDR)
+    }
+
+    public func clearForegroundRecoveryPicture() {
+        foregroundRecoveryFrame = nil
+        foregroundRecoveryStillView?.clearStill()
+    }
+
+    func captureForegroundRecoveryPicture() {
+        guard foregroundRecoveryStillView != nil, !isLive, !isSeeking, !pictureInPictureActive,
+              hasFirstFrameReadyForDisplay,
+              let buffer = softwareHost?.displayedFrame() else { return }
+        foregroundRecoveryFrame = (buffer, Self.heldPictureIsHDR(videoFormat))
+    }
+
+    func captureNativeForegroundRecoveryPicture() async {
+        guard foregroundRecoveryStillView != nil, !isLive, !isSeeking, !pictureInPictureActive,
+              !Self.heldPictureNeedsReshaping(videoFormat: videoFormat, dolbyVisionProfile: sourceDVProfile),
+              let host = nativeHost, !host.didReachEnd, !Self.externalPlaybackActive(host),
+              hasFirstFrameReadyForDisplay else { return }
+        let generation = loadGeneration
+        let isHDR = Self.heldPictureIsHDR(videoFormat)
+        guard let buffer = await host.captureDisplayedFrame(timeout: .milliseconds(120)),
+              isBackgrounded, !pictureInPictureActive, !host.didReachEnd,
+              nativeHost === host, loadGeneration == generation else { return }
+        foregroundRecoveryFrame = (buffer, isHDR)
+    }
+    #endif
+
     /// Borrows the software renderer's newest enqueued picture for infrequent analysis.
     ///
     /// This does not decode, seek, install a tap, or start a sampling clock. Treat the

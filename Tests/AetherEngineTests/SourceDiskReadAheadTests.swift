@@ -139,6 +139,44 @@ struct SourceDiskReadAheadTests {
         #expect(starts.filter { $0.hasPrefix("bytes=0-") }.count == 1)
     }
 
+    @Test("Reading a cached prefix during a frontier retry preserves healthy parallel ranges")
+    func readDuringRetryKeepsLaterTransfers() async throws {
+        let block = 1 << 20
+        let size = 18 * block
+        let seed = Data(repeating: 0x61, count: block)
+        let bytes = Data(repeating: 0x61, count: size)
+        let first = ProbeTestGate()
+        let later = ProbeTestGate()
+        let origin = try ProbeHTTPTestOrigin(data: bytes, response: { request, _ in
+            if request.range?.hasPrefix("bytes=\(block - 256)-") == true {
+                first.wait()
+                return Data("HTTP/1.1 502 Bad Gateway\r\nRetry-After: 20\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            }
+            later.wait()
+            return Self.pinnedResponse(to: request, bytes: bytes)
+        })
+        defer { first.open(); later.open(); origin.stop() }
+        let cache = try Self.makeCache(origin, size: size, budget: size)
+        defer { cache.close() }
+        cache.start(offset: 0, seed: seed)
+        try await waitFor { first.entered && origin.requests.count == 3 }
+        first.open()
+        try await waitFor { cache.status?.isRecovering == true && cache.status?.activeRequests == 2 }
+
+        var byte: UInt8 = 0
+        guard case .bytes(1) = cache.read(into: &byte, size: 1, offset: 1, interrupted: { false }) else {
+            Issue.record("The committed prefix could not be read while the frontier retried")
+            return
+        }
+        #expect(byte == 0x61)
+        #expect(cache.status?.requestLimit == 4)
+        #expect(cache.status?.receivingRequests == 0)
+        #expect(cache.status?.activeRequests == 2)
+        later.open()
+        try await waitFor { cache.status?.cachedByteRanges.contains(Int64(2 * block)..<Int64(size)) == true }
+        #expect(origin.requests.count == 3)
+    }
+
     @Test("A paused cache resumes filling after its initial retry burst")
     func resumesAfterTransientOriginCooldown() async throws {
         let block = 1 << 20
@@ -320,6 +358,57 @@ struct SourceDiskReadAheadTests {
             $0.headers["if-match"] == "\"original\"" && $0.headers["x-playback-ticket"] == "fixture"
         })
         #expect((reader.sourceDiskReadAheadStatus?.residentBytes ?? 0) <= Int64(budget))
+    }
+
+    @Test("Reopen validates the current HTTP representation and keeps the resume window across an index read")
+    func reattachValidatedDiskWindow() async throws {
+        let budget = 1 << 20
+        let destination = 6 << 20
+        let size = destination + budget
+        let origin = try #require(RangeFilesOrigin())
+        defer { origin.stop() }
+        let resolver = try #require(CannedHTTPOrigin())
+        defer { resolver.stop() }
+        let url = try #require(URL(string: resolver.baseURL + "/resolve"))
+        for change in ["none", "account", "source", "signedTarget", "etag", "size", "budget", "optOut"] {
+            resolver.route("/resolve", .redirect(to: origin.baseURL + "/retention?signature=first"))
+            let accountFile = UUID().uuidString
+            let original = Data(repeating: 0x71, count: size)
+            origin.serve("/retention", original, etag: "\"v1\"")
+            let first = AVIOReader(url: url, boundedInitialFetch: 256 << 10,
+                                   sourceDiskReadAheadBytes: budget, sourceDiskReadAheadRetentionID: accountFile)
+            try first.open()
+            #expect(first.seek(offset: Int64(destination), whence: 0) == Int64(destination))
+            try await waitFor { first.sourceDiskReadAheadStatus?.aheadBytes == Int64(budget) }
+            first.markClosed()
+            first.close()
+
+            let path = change == "source" ? "/another" : "/resolve"
+            let expected: UInt8 = change == "none" ? 0x71 : 0x52
+            let current = Data(repeating: expected, count: change == "size" ? size + 1 : size)
+            origin.serve("/retention", current, etag: change == "etag" ? "\"v2\"" : "\"v1\"")
+            let signature = change == "signedTarget" ? "second" : "first"
+            resolver.route(path, .redirect(to: origin.baseURL + "/retention?signature=\(signature)"))
+            let nextURL = try #require(URL(string: resolver.baseURL + path))
+            let nextBudget = change == "budget" ? budget / 2 : budget
+            let reopened = AVIOReader(url: nextURL, boundedInitialFetch: 256 << 10,
+                                      sourceDiskReadAheadBytes: nextBudget,
+                                      sourceDiskReadAheadRetentionID: change == "optOut" ? nil : (change == "account" ? "another" : accountFile))
+            defer { reopened.markClosed(); reopened.close() }
+            let openRequest = origin.requests.count
+            try reopened.open()
+            #expect(origin.requests.dropFirst(openRequest).contains { $0.range?.hasPrefix("bytes=0-") == true })
+            var byte: UInt8 = 0
+            #expect(reopened.read(into: &byte, size: 1) == 1)
+            #expect(reopened.seek(offset: Int64(destination), whence: 0) == Int64(destination))
+            #expect(reopened.read(into: &byte, size: 1) == 1)
+            #expect(byte == expected)
+            let fetchedAgain = origin.requests.dropFirst(openRequest).contains {
+                $0.range?.hasPrefix("bytes=\(destination)-") == true
+            }
+            #expect(fetchedAgain == (change != "none"))
+            #expect((reopened.sourceDiskReadAheadStatus?.residentBytes ?? 0) <= Int64(nextBudget))
+        }
     }
 
     @Test("An origin without a strong validator falls back to the ordinary seekable reader")

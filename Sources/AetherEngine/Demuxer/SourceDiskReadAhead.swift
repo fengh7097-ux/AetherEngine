@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -8,6 +9,9 @@ public struct SourceDiskReadAheadStatus: Sendable, Equatable {
     public let aheadBytes: Int64
     /// HTTP range transfers waiting for their completion callback.
     public let activeRequests: Int
+    /// Current origin concurrency ceiling and requests which delivered payload in the past second.
+    public let requestLimit: Int?
+    public let receivingRequests: Int?
     /// Sorted, merged intervals whose original file bytes are on disk.
     public let cachedByteRanges: [Range<Int64>]
     /// The committed interval containing the current source read position.
@@ -19,11 +23,13 @@ public struct SourceDiskReadAheadStatus: Sendable, Equatable {
     public init(residentBytes: Int64, effectiveBudgetBytes: Int64, aheadBytes: Int64,
                 activeRequests: Int = 0, cachedByteRanges: [Range<Int64>] = [],
                 contiguousByteRange: Range<Int64>? = nil, receivedBytes: Int64 = 0,
-                isRecovering: Bool = false) {
+                isRecovering: Bool = false, requestLimit: Int? = nil, receivingRequests: Int? = nil) {
         self.residentBytes = residentBytes
         self.effectiveBudgetBytes = effectiveBudgetBytes
         self.aheadBytes = aheadBytes
         self.activeRequests = activeRequests
+        self.requestLimit = requestLimit
+        self.receivingRequests = receivingRequests
         self.cachedByteRanges = cachedByteRanges
         self.contiguousByteRange = contiguousByteRange
         self.receivedBytes = receivedBytes
@@ -55,8 +61,15 @@ final class SourceDiskReadAhead: @unchecked Sendable {
 
         static func strongETag(in response: HTTPURLResponse) -> String? {
             guard let etag = response.value(forHTTPHeaderField: "ETag"),
-                  etag.utf8.count >= 2, etag.first == "\"", etag.last == "\"" else { return nil }
+                  etag.utf8.count >= 2, etag.first == "\"", etag.last == "\"",
+                  etag.utf8.dropFirst().dropLast().allSatisfy({ $0 == 0x21 || (0x23...0x7e).contains($0) || $0 >= 0x80 })
+            else { return nil }
             return etag
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.size == rhs.size && lhs.etag.utf8.elementsEqual(rhs.etag.utf8)
+                && lhs.url.absoluteString.utf8.elementsEqual(rhs.url.absoluteString.utf8)
         }
 
         func applyConditions(to request: inout URLRequest) {
@@ -123,12 +136,95 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         var task: URLSessionDataTask?
         var completed: TransferEnd?
         var superseded = false
+        var lastPayload: DispatchTime?
     }
 
     private enum Work {
         case fetch(UUID, Download)
         case store(UUID, Download, TransferEnd)
         case evict(Chunk)
+    }
+
+    /// All owners refer to the same immutable files and the same volume reservation. The last
+    /// owner removes the directory, including on expiry, failed validation, or a normal close.
+    private final class DiskLease: Sendable {
+        let directory: URL
+        let fd: Int32
+        let claim: RetentionClaims.Claim
+
+        init?(parent: URL, requestedBytes: Int) {
+            guard let free = SourceDiskReadAhead.availableBytes(on: parent) else { return nil }
+            let claim = RetentionClaims.shared.claim(volumeAvailableBytes: max(0, free - SourceDiskReadAhead.freeReserve)) { remaining in
+                max(0, min(requestedBytes, SourceDiskReadAhead.maxBudget, Int(remaining ?? 0)))
+            }
+            guard claim.bytes > 0 else { return nil }
+            directory = parent.appendingPathComponent(SourceDiskReadAhead.directoryPrefix + UUID().uuidString, isDirectory: true)
+            guard mkdir(directory.path, 0o700) == 0 else { return nil }
+            guard let fd = try? SessionDirectoryLiveness.acquireExclusive(sessionDir: directory) else {
+                try? FileManager.default.removeItem(at: directory)
+                return nil
+            }
+            self.fd = fd
+            self.claim = claim
+        }
+
+        deinit {
+            do { try FileManager.default.removeItem(at: directory) }
+            catch { EngineLog.emit("[SourceDiskReadAhead] temporary directory cleanup failed", category: .demux) }
+            Darwin.close(fd)
+            claim.release()
+        }
+    }
+
+    /// Hash URI strings so credentials embedded in a signed URL do not enter the parked slot.
+    private struct RetentionKey: Equatable {
+        let accountFile: String
+        let sourceURI: SHA256.Digest
+        let finalURI: SHA256.Digest
+        let etag: Data
+        let size: Int64
+
+        init?(_ id: String?, sourceURL: URL, representation: Representation) {
+            guard let id, !id.isEmpty else { return nil }
+            accountFile = id
+            sourceURI = SHA256.hash(data: Data(sourceURL.absoluteString.utf8))
+            finalURI = SHA256.hash(data: Data(representation.url.absoluteString.utf8))
+            etag = Data(representation.etag.utf8)
+            size = representation.size
+        }
+    }
+
+    private struct ParkedWindow {
+        let key: RetentionKey
+        let lease: DiskLease
+        let chunks: [Chunk]
+        let workerDone: DispatchGroup
+        let cursor: Int64
+        let token = UUID()
+        let expires = DispatchTime.now() + .seconds(120)
+    }
+
+    private final class RetentionSlot: @unchecked Sendable {
+        static let shared = RetentionSlot()
+        private let lock = NSLock()
+        private var window: ParkedWindow?
+
+        func put(_ entry: ParkedWindow) {
+            lock.withLock { window = entry }
+            let token = entry.token
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: entry.expires) { [self] in
+                lock.withLock { if window?.token == token { window = nil } }
+            }
+        }
+
+        func take(_ key: RetentionKey, budget: Int) -> ParkedWindow? {
+            lock.withLock {
+                defer { window = nil }
+                guard let window, window.key == key, window.expires > .now(),
+                      window.lease.claim.bytes <= budget else { return nil }
+                return window
+            }
+        }
     }
 
     private static let directoryPrefix = "aether-source-bytes-"
@@ -145,20 +241,25 @@ final class SourceDiskReadAhead: @unchecked Sendable {
     let representation: Representation
     private let sourceURL: URL
     private let directory: URL
-    private let leaseFD: Int32
+    private var diskLease: DiskLease?
+    private let retentionKey: RetentionKey?
+    private let workerDone = DispatchGroup()
+    private var resumeProtectionDeadline: DispatchTime?
+    private let resumeAnchor: Int64?
+    let resumedFromDisk: Bool
     private let headers: [String: String]
     private let requestHeaders: RequestHeaderStore?
     private let diagnosticContext: SourceNetworkDiagnostics.Context?
     private let onReceive: @Sendable (Int) -> Void
     private let condition = NSCondition()
     private let initialBudget: Int64
-    private let claim: RetentionClaims.Claim
     private var effectiveBudget: Int64
     private var chunks: [Chunk] = []
     private var resident: Int64 = 0
     private var receivedBytes: Int64 = 0
     private var cursor: Int64 = 0
     private var cursorRevision: UInt64 = 0
+    private var schedulerLimit = SourceDiskReadAhead.maxConcurrentRequests
     private var urgentRangePending = true
     private var started = false
     private var closed = false
@@ -171,42 +272,45 @@ final class SourceDiskReadAhead: @unchecked Sendable {
     private var retries: [Int64: Retry] = [:]
 
     init?(representation: Representation, requestedBytes: Int, sourceURL: URL? = nil,
-          headers: [String: String], requestHeaders: RequestHeaderStore? = nil,
+          retentionID: String? = nil, headers: [String: String], requestHeaders: RequestHeaderStore? = nil,
           diagnosticContext: SourceNetworkDiagnostics.Context?, onReceive: @escaping @Sendable (Int) -> Void) {
-        let parent = FileManager.default.temporaryDirectory
-        guard let free = Self.availableBytes(on: parent) else { return nil }
-        let safeFree = max(0, free - Self.freeReserve)
-        let claim = RetentionClaims.shared.claim(volumeAvailableBytes: safeFree) { remaining in
-            max(0, min(requestedBytes, Self.maxBudget, Int(remaining ?? 0)))
+        let sourceURL = sourceURL ?? representation.url
+        let key = RetentionKey(retentionID, sourceURL: sourceURL, representation: representation)
+        retentionKey = key
+        let parked = key.flatMap { RetentionSlot.shared.take($0, budget: requestedBytes) }
+        let lease: DiskLease
+        // close() does not wait on the UI thread. A consumer waits for the previous worker's
+        // last uncommitted write/unlink and any pread to finish before using the same lease.
+        if let parked, parked.workerDone.wait(timeout: .now() + .seconds(2)) == .success {
+            lease = parked.lease
+            chunks = parked.chunks
+            resident = parked.chunks.reduce(0) { $0 + Int64($1.range.count) }
+            resumeAnchor = parked.cursor
+            resumedFromDisk = true
+            resumeProtectionDeadline = .now() + .seconds(30)
+        } else {
+            guard let fresh = DiskLease(parent: FileManager.default.temporaryDirectory,
+                                        requestedBytes: requestedBytes) else { return nil }
+            lease = fresh
+            resumeAnchor = nil
+            resumedFromDisk = false
         }
-        guard claim.bytes > 0 else { return nil }
-        let directory = parent.appendingPathComponent(Self.directoryPrefix + UUID().uuidString, isDirectory: true)
-        guard mkdir(directory.path, 0o700) == 0 else { return nil }
-        guard let fd = try? SessionDirectoryLiveness.acquireExclusive(sessionDir: directory) else {
-            try? FileManager.default.removeItem(at: directory)
-            return nil
-        }
-        leaseFD = fd
+        diskLease = lease
+        self.directory = lease.directory
         self.representation = representation
-        self.sourceURL = sourceURL ?? representation.url
-        self.directory = directory
+        self.sourceURL = sourceURL
         self.headers = headers
         self.requestHeaders = requestHeaders
         self.diagnosticContext = diagnosticContext
         self.onReceive = onReceive
-        self.claim = claim
-        initialBudget = Int64(claim.bytes)
-        effectiveBudget = Int64(claim.bytes)
-        claim.track { [weak self] in
+        initialBudget = Int64(lease.claim.bytes)
+        effectiveBudget = initialBudget
+        lease.claim.track { [weak self] in
             guard let self else { return 0 }
             condition.lock()
             defer { condition.unlock() }
             return Int(resident)
         }
-    }
-
-    deinit {
-        if !started { removeDirectory() }
     }
 
     private static func availableBytes(on url: URL) -> Int64? {
@@ -221,10 +325,12 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             return
         }
         started = true
+        workerDone.enter()
         if cursorRevision == 0 { cursor = offset }
         receivedBytes = Int64(seed.count)
         condition.unlock()
         let worker = Thread { [self] in
+            defer { workerDone.leave() }
             autoreleasepool {
                 _ = SessionDirectoryLiveness.sweepStale(
                     base: directory.deletingLastPathComponent(), currentSession: directory.lastPathComponent,
@@ -234,7 +340,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                             && UUID(uuidString: String(name.dropFirst(Self.directoryPrefix.count))) != nil
                     }, logPrefix: "[SourceDiskReadAhead]")
                 let count = Int64(seed.count)
-                if count > 0, count <= initialBudget, count <= representation.size - offset, !isClosed {
+                if !resumedFromDisk, count > 0, count <= initialBudget, count <= representation.size - offset, !isClosed {
                     store(seed, range: offset..<(offset + count), overlap: 0, downloadID: nil)
                 }
             }
@@ -246,6 +352,8 @@ final class SourceDiskReadAhead: @unchecked Sendable {
     }
 
     var status: SourceDiskReadAheadStatus? {
+        let requestLimit = min(Self.maxConcurrentRequests,
+                               OriginRequestBudget.shared.limit(for: representation.url) ?? Self.maxConcurrentRequests)
         condition.lock()
         defer { condition.unlock() }
         guard !closed, failure == nil else { return nil }
@@ -257,15 +365,38 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                 ranges.append(chunk.range)
             }
         }
+        let active = downloads.values.filter { $0.task != nil && !$0.superseded }
+        let now = DispatchTime.now()
+        let receiving = active.filter { $0.lastPayload.map { $0 + .seconds(1) > now } ?? false }
         return SourceDiskReadAheadStatus(
             residentBytes: resident, effectiveBudgetBytes: effectiveBudget,
             aheadBytes: frontierLocked() - cursor,
-            activeRequests: downloads.values.filter { $0.task != nil && !$0.superseded }.count,
+            activeRequests: active.count,
             cachedByteRanges: ranges, contiguousByteRange: ranges.first { $0.contains(cursor) },
             receivedBytes: receivedBytes,
             isRecovering: retries.values.contains {
                 $0.range.upperBound > cursor && $0.range.lowerBound < windowEndLocked()
-            })
+            }, requestLimit: requestLimit, receivingRequests: receiving.count)
+    }
+
+    enum ReadAdmission { case disk, bootstrap, resume }
+
+    /// Container setup can read from the head or tail before seeking to the saved time. Keep
+    /// its pinned network reads from evicting the previous disk window during that interval.
+    func admitRead(at offset: Int64) -> ReadAdmission {
+        condition.lock()
+        defer { condition.unlock() }
+        guard let deadline = resumeProtectionDeadline else { return .disk }
+        if deadline > .now() {
+            guard chunks.contains(where: { $0.range.contains(offset) }) else { return .bootstrap }
+            // An old head/index may be resident too. Serve it without unprotecting the
+            // rest until the caller reads near the former playback cursor.
+            if let resumeAnchor, abs(offset - resumeAnchor) > Self.rangeBytes { return .disk }
+        }
+        resumeProtectionDeadline = nil
+        _ = moveLocked(to: offset)
+        condition.broadcast()
+        return .resume
     }
 
     func move(to offset: Int64) {
@@ -343,13 +474,28 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         return .interrupted
     }
 
-    func close() {
+    func close(retainForReopen: Bool = false) {
         condition.lock()
+        guard !closed else { condition.unlock(); return }
+        let parked: ParkedWindow?
+        if retainForReopen, let retentionKey, let diskLease, started, failure == nil,
+           !chunks.isEmpty, !retries.values.contains(where: { $0.identityUnverified }) {
+            let anchor = resumeProtectionDeadline == nil ? cursor : (resumeAnchor ?? cursor)
+            parked = ParkedWindow(key: retentionKey, lease: diskLease, chunks: chunks,
+                                  workerDone: workerDone, cursor: anchor)
+        } else {
+            parked = nil
+        }
         closed = true
         let tasks = downloads.values.compactMap(\.task)
         condition.broadcast()
         condition.unlock()
         for task in tasks { task.cancel() }
+        if let parked {
+            let used = parked.chunks.reduce(0) { $0 + $1.range.count }
+            parked.lease.claim.track { used }
+            RetentionSlot.shared.put(parked)
+        }
     }
 
     /// The small immutable extent list is sorted under the condition, with non-overlapping ranges.
@@ -376,8 +522,20 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         let hasFrontier = downloads.values.contains { !$0.superseded && $0.range.contains(frontier) }
         urgentRangePending = !hasFrontier && frontier - offset < Self.urgentRangeBytes
         var obsolete: [URLSessionDataTask] = []
-        for (id, download) in downloads where !download.superseded {
-            if !download.range.overlaps(window) || (!hasFrontier && download.range.lowerBound > frontier) {
+        // Leave useful in-window transfers alone while a failed frontier backs off. A real
+        // seek to a new hole only needs one available slot and some room for its first range.
+        let pending = downloads.filter { !$0.value.superseded }
+        let outgoing = pending.filter { !$0.value.range.overlaps(window) }
+        let needsSlot = pending.count >= schedulerLimit || resident + reserved >= effectiveBudget
+        let preemptID: UUID?
+        if outgoing.isEmpty, needsSlot, frontier == offset, !hasFrontier, retryLocked(at: frontier) == nil {
+            preemptID = pending.filter { $0.value.completed == nil && $0.value.range.lowerBound > frontier }
+                .max { $0.value.range.lowerBound < $1.value.range.lowerBound }?.key
+        } else {
+            preemptID = nil
+        }
+        for (id, download) in pending {
+            if !download.range.overlaps(window) || id == preemptID {
                 downloads[id]?.superseded = true
                 if let task = download.task { obsolete.append(task) }
             } else if download.range.contains(frontier) {
@@ -405,8 +563,12 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             downloads.removeAll()
             reserved = 0
             while !reading.isEmpty { condition.wait() }
+            // Drop outside the condition. Releasing a lease interacts with the volume
+            // ledger, whose usage callback may itself need this condition.
+            let finishedLease = diskLease
+            diskLease = nil
             condition.unlock()
-            removeDirectory()
+            withExtendedLifetime(finishedLease) {}
         }
         while let work = nextWork() {
             autoreleasepool {
@@ -423,16 +585,6 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         }
     }
 
-    private func removeDirectory() {
-        do {
-            try FileManager.default.removeItem(at: directory)
-        } catch {
-            EngineLog.emit("[SourceDiskReadAhead] temporary directory cleanup failed", category: .demux)
-        }
-        Darwin.close(leaseFD)
-        claim.release()
-    }
-
     /// Only the coordinator reserves ranges, writes files, and evicts them. Network callbacks
     /// leave completed bodies attached to their reservations until the coordinator handles them.
     private func nextWork() -> Work? {
@@ -443,6 +595,12 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             guard !closed, failure == nil else {
                 condition.unlock()
                 return nil
+            }
+            schedulerLimit = min(Self.maxConcurrentRequests, originLimit)
+            if resumeProtectionDeadline != nil {
+                condition.wait()
+                condition.unlock()
+                continue
             }
             effectiveBudget = resident + min(initialBudget - resident, max(available, reserved))
             if let (id, download) = downloads.first(where: { $0.value.completed != nil }),
@@ -459,7 +617,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             let now = Date()
             if let originRetryAt, originRetryAt <= now { self.originRetryAt = nil }
             var wakeAt = originRetryAt
-            if wakeAt == nil, downloads.count < min(Self.maxConcurrentRequests, originLimit),
+            if wakeAt == nil, downloads.count < schedulerLimit,
                let work = planWorkLocked(now: now, wakeAt: &wakeAt) {
                 condition.unlock()
                 return work
@@ -588,13 +746,16 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                                      credentialOrigin: sourceURL,
                                      resolverHeaders: download.resolveAgain ? transportHeaders : nil,
                                      context: diagnosticContext, onReceive: { [weak self] count in
-            self?.recordReceived(count)
+            self?.recordReceived(count, for: id)
         }) { [weak self] result in
             if case .finished(let end) = result, let failure = end.failure,
                let status = failure.status, AVIOReader.isRateLimitStatus(status) {
                 budget.noteRefusal(for: origin, status: status, retryAfter: failure.retryAfter)
             }
             lease.release()
+            if case .finished(let end) = result, end.failure == nil {
+                budget.noteSuccessfulDiskRange(for: origin, maximumConcurrent: Self.maxConcurrentRequests)
+            }
             self?.finishFetch(id, result: result, headerRevision: credentials?.revision)
         }
         if range.contains(frontierLocked()) {
@@ -606,9 +767,13 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         condition.unlock()
     }
 
-    private func recordReceived(_ count: Int) {
+    private func recordReceived(_ count: Int, for id: UUID) {
         condition.lock()
         receivedBytes += Int64(count)
+        let now = DispatchTime.now()
+        if count > 0, downloads[id]?.lastPayload.map({ $0 + .milliseconds(200) < now }) ?? true {
+            downloads[id]?.lastPayload = now
+        }
         condition.unlock()
         onReceive(count)
     }

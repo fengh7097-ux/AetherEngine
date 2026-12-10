@@ -456,6 +456,9 @@ extension AetherEngine {
     /// (issue #15); keepCustomReader=true retains the byte-source reader.
     /// clock.currentTime/loadedURL/loadedOptions are preserved so reloadAtCurrentPosition() resumes correctly.
     func releaseVideoPipelineForBackground() {
+        #if os(iOS)
+        captureForegroundRecoveryPicture()
+        #endif
         // #357: park the selection first. The foreground reload snapshots at reload time, which on
         // this path is long after stopInternal wiped what it wants.
         captureBackgroundTeardownSelection()
@@ -537,6 +540,14 @@ extension AetherEngine {
     func teardownVideoForBackground() async {
         let app = UIApplication.shared
         let bgTask = app.beginBackgroundTask(withName: "AetherEngine.bgVideoTeardown")
+        #if os(iOS)
+        let generation = loadGeneration
+        await captureNativeForegroundRecoveryPicture()
+        guard isBackgrounded, generation == loadGeneration else {
+            if bgTask != .invalid { app.endBackgroundTask(bgTask) }
+            return
+        }
+        #endif
         releaseVideoPipelineForBackground()
         // Wait for the loopback server's detached cleanup (<=3 s producer drain + socket shutdown) before releasing.
         try? await Task.sleep(nanoseconds: 3_500_000_000)
@@ -604,11 +615,7 @@ extension AetherEngine {
         if Self.backgroundDecision(backgroundDecisionInputs, trigger: .graceAssertionReclaimed)
             == .step(.perform(.teardownVideo)) {
             EngineLog.emit("[AetherEngine] background grace assertion expired early, synchronous teardown (#127)", category: .engine)
-            captureBackgroundTeardownSelection()   // #357, as in teardownVideoForBackground
-            stopInternal(resetDisplayCriteria: false, keepNativeHost: true, keepCustomReader: true)
-            closeLiveIngestForBackground()
-            releaseSubtitleProxyForBackground()
-            state = .paused
+            releaseVideoPipelineForBackground()
         }
         endBackgroundGraceAssertion(assertion)
     }

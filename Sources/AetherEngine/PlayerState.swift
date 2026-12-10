@@ -1266,6 +1266,9 @@ public struct LoadOptions: Sendable, Equatable {
     public var sessionCacheByteBudget: Int? = nil
     /// Opt-in temporary original-byte read-ahead for seekable HTTP VOD, capped at 5 GB.
     public var sourceDiskReadAheadBytes: Int? = nil
+    /// An opaque account-and-file identity permits one stopped HTTP disk window to be
+    /// reused for 120 seconds after a fresh representation check. Never pass credentials.
+    public var sourceDiskReadAheadRetentionID: String? = nil
     /// Opt-in hard total for resident AND in-flight fMP4 bytes. Unlike retention, this is not raised to the old hard window.
     public var sessionCacheHardLimitBytes: Int? = nil
     /// Free volume headroom preserved before every admitted disk write.
@@ -1518,6 +1521,7 @@ public struct LoadOptions: Sendable, Equatable {
         forwardBufferSegments: Int? = nil,
         sessionCacheByteBudget: Int? = nil,
         sourceDiskReadAheadBytes: Int? = nil,
+        sourceDiskReadAheadRetentionID: String? = nil,
         sessionCacheHardLimitBytes: Int? = nil,
         sessionCacheFreeReserveBytes: Int = 0,
         softwarePacketCacheStorage: SoftwarePacketCacheStorage = .automatic,
@@ -1605,6 +1609,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.forwardBufferSegments = forwardBufferSegments
         self.sessionCacheByteBudget = sessionCacheByteBudget
         self.sourceDiskReadAheadBytes = sourceDiskReadAheadBytes
+        self.sourceDiskReadAheadRetentionID = sourceDiskReadAheadRetentionID
         self.sessionCacheHardLimitBytes = sessionCacheHardLimitBytes
         self.sessionCacheFreeReserveBytes = max(0, sessionCacheFreeReserveBytes)
         self.softwarePacketCacheStorage = softwarePacketCacheStorage

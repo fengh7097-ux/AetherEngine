@@ -39,7 +39,7 @@ extension AetherEngine {
             .withUntaggedVideoColor(options.untaggedVideoColor)
             .withDiagnosticContext(options.sourceDiagnosticsContext)
             .withRequestHeaders(sessionRequestHeaders)
-            .withSourceDiskReadAhead(options.sourceDiskReadAheadBytes)
+            .withSourceDiskReadAhead(options.sourceDiskReadAheadBytes, retentionID: options.sourceDiskReadAheadRetentionID)
             .withLiveReopenURL(options.isLive && !isCustomSource ? liveReopenURL : nil)
     }
 
@@ -1076,7 +1076,8 @@ extension AetherEngine {
             sessionCacheByteBudget: loadedOptions.sessionCacheByteBudget,
             sessionCacheHardLimitBytes: loadedOptions.sessionCacheHardLimitBytes,
             sessionCacheFreeReserveBytes: loadedOptions.sessionCacheFreeReserveBytes,
-            sourceDiskReadAheadBytes: loadedOptions.sourceDiskReadAheadBytes
+            sourceDiskReadAheadBytes: loadedOptions.sourceDiskReadAheadBytes,
+            sourceDiskReadAheadRetentionID: loadedOptions.sourceDiskReadAheadRetentionID
         )
         sessionCacheStatusToken &+= 1
         let cacheStatusToken = sessionCacheStatusToken

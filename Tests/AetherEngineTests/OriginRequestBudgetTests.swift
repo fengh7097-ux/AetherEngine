@@ -20,6 +20,53 @@ struct OriginRequestBudgetTests {
         return budget
     }
 
+    @Test("Validated disk reads regain one origin slot at a time")
+    func diskReadConcurrencyRecoversAfterRefusals() {
+        let clock = ManualDispatchClock()
+        let budget = freshBudget(now: { clock.now() })
+        let four = (0..<4).map { _ in budget.tryAcquire(for: url, label: "disk") }
+        #expect(four.allSatisfy { $0 != nil })
+        #expect(budget.noteRefusal(for: url, status: 429) == 2)
+        #expect(budget.noteRefusal(for: url, status: 503) == 1)
+        four.forEach { budget.release($0) }
+
+        clock.advance(by: 59)
+        budget.noteSuccessfulDiskRange(for: url, maximumConcurrent: 4)
+        #expect(budget.limit(for: url) == 1)
+
+        clock.advance(by: 1)
+        budget.noteSuccessfulDiskRange(for: url, maximumConcurrent: 4)
+        #expect(budget.limit(for: url) == 2)
+        budget.noteSuccessfulDiskRange(for: url, maximumConcurrent: 4)
+        #expect(budget.limit(for: url) == 2)
+
+        clock.advance(by: 10)
+        budget.noteSuccessfulDiskRange(for: url, maximumConcurrent: 4)
+        #expect(budget.limit(for: url) == 3)
+        clock.advance(by: 10)
+        budget.noteSuccessfulDiskRange(for: url, maximumConcurrent: 4)
+        #expect(budget.limit(for: url) == 4)
+        clock.advance(by: 30)
+        budget.noteSuccessfulDiskRange(for: url, maximumConcurrent: 4)
+        #expect(budget.limit(for: url) == 4)
+    }
+
+    @Test("Disk success does not bypass an explicit cap or a long Retry-After")
+    func diskRecoveryHonorsExistingLimits() {
+        let clock = ManualDispatchClock()
+        let budget = freshBudget(now: { clock.now() })
+        #expect(budget.noteRefusal(for: url, status: 429, retryAfter: 90) == 1)
+        clock.advance(by: 60)
+        budget.noteSuccessfulDiskRange(for: url, maximumConcurrent: 4)
+        #expect(budget.limit(for: url) == 1)
+        #expect(budget.tryAcquire(for: url, label: "disk") == nil)
+
+        clock.advance(by: 31)
+        budget.setHostLimit(1, for: url)
+        budget.noteSuccessfulDiskRange(for: url, maximumConcurrent: 4)
+        #expect(budget.limit(for: url) == 1)
+    }
+
     @Test("network completion returns a lease while its caller still retains it",
           .timeLimit(.minutes(3)))
     func completedLeaseUnblocksNextReader() async throws {

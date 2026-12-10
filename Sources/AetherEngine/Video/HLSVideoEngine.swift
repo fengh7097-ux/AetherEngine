@@ -1369,7 +1369,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
         sessionCacheByteBudget: Int? = nil,
         sessionCacheHardLimitBytes: Int? = nil,
         sessionCacheFreeReserveBytes: Int = 0,
-        sourceDiskReadAheadBytes: Int? = nil
+        sourceDiskReadAheadBytes: Int? = nil,
+        sourceDiskReadAheadRetentionID: String? = nil
     ) {
         self.sourceURL = url
         self.refusalBooksURL = refusalBooksURL ?? url
@@ -1392,7 +1393,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             .withSourceOpenPolicy(sourceOpenPolicy)
             .withUntaggedVideoColor(untaggedVideoColor)
             .withDiagnosticContext(diagnosticContext)
-            .withSourceDiskReadAhead(sourceDiskReadAheadBytes)
+            .withSourceDiskReadAhead(sourceDiskReadAheadBytes, retentionID: sourceDiskReadAheadRetentionID)
         let companionBaseProfile: DemuxerOpenProfile = companionAudioReader is HLSLiveIngestReader
             ? .liveHLSAudioIngest
             : baseOpenProfile
@@ -1676,7 +1677,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             .withSequentialOrigin(sequentialOrigin, declaredDuration: declaredDurationSeconds)
             .withHeldSourceConnection(heldSourceConnection)
             .withRequestHeaders(requestHeaders)
-            .withSourceDiskReadAhead(openProfile.sourceDiskReadAheadBytes)
+            .withSourceDiskReadAhead(openProfile.sourceDiskReadAheadBytes, retentionID: openProfile.sourceDiskReadAheadRetentionID)
     }
 
     /// `LoadOptions.sequentialOrigin` for this session. Gates the VOD readError revive
