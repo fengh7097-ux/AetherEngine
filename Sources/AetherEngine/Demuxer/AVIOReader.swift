@@ -1925,7 +1925,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
         guard let cache = SourceDiskReadAhead(
             representation: identity, requestedBytes: requested, sourceURL: url,
-            headers: { [weak self] in self?.extraHeaders ?? [:] },
+            headers: openedHeaders, requestHeaders: requestHeaderStore,
             diagnosticContext: diagnosticContext, onReceive: { [weak self] in self?.addBytesFetched($0) }
         ) else {
             EngineLog.emit("[SourceDiskReadAhead] unavailable: temporary disk budget or directory", category: .demux)
@@ -2651,7 +2651,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             sourceDiskReadAhead = nil
             winCond.unlock()
             cache.close()
-            EngineLog.emit("[SourceDiskReadAhead] the source representation changed; a new load is required", category: .demux)
+            EngineLog.emit("[SourceDiskReadAhead] the pinned source representation no longer matches; a new load is required",
+                           category: .demux)
             return FFmpegErr.eio
         case .fallback:
             winCond.lock()
