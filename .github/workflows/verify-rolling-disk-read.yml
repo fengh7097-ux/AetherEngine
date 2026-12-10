@@ -1,0 +1,16 @@
+name: Rolling disk cache checks
+on:
+  push:
+    branches: [codex/verify-rolling-disk-read]
+permissions:
+  contents: read
+jobs:
+  source-cache:
+    runs-on: xcode-27
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Exercise HTTP range failures, rolling windows and AVFoundation
+        run: xcrun swift test --filter 'SourceDiskReadAhead|NativeHTTPPlaybackAsset'
