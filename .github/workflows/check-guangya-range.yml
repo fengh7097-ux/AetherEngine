@@ -1,0 +1,31 @@
+name: Guangya Range selection policy
+on:
+  push:
+    branches: [codex/verify-guangya-policy]
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check the production selection policy
+        run: |
+          set -euo pipefail
+          swift --version
+          scratch="$(mktemp -d)"
+          mkdir -p "$scratch/Sources/AetherEngine" "$scratch/Tests/AetherEngineTests"
+          cp Sources/AetherEngine/Demuxer/SourceDiskRangeTransportPolicy.swift "$scratch/Sources/AetherEngine/"
+          cp Tests/AetherEngineTests/SourceDiskRangeTransportPolicyTests.swift "$scratch/Tests/AetherEngineTests/"
+          cat > "$scratch/Package.swift" <<'SWIFT'
+          // swift-tools-version: 6.0
+          import PackageDescription
+          let package = Package(name: "RangePolicyCheck", targets: [
+              .target(name: "AetherEngine"),
+              .testTarget(name: "AetherEngineTests", dependencies: ["AetherEngine"]),
+          ])
+          SWIFT
+          swift test --package-path "$scratch"
