@@ -10,14 +10,24 @@ public struct SourceDiskReadAheadStatus: Sendable, Equatable {
     public let activeRequests: Int
     /// Sorted, merged intervals whose original file bytes are on disk.
     public let cachedByteRanges: [Range<Int64>]
+    /// The committed interval containing the current source read position.
+    public let contiguousByteRange: Range<Int64>?
+    /// Payload received over the network, including transfer overlap and retransmissions.
+    public let receivedBytes: Int64
+    public let isRecovering: Bool
 
     public init(residentBytes: Int64, effectiveBudgetBytes: Int64, aheadBytes: Int64,
-                activeRequests: Int = 0, cachedByteRanges: [Range<Int64>] = []) {
+                activeRequests: Int = 0, cachedByteRanges: [Range<Int64>] = [],
+                contiguousByteRange: Range<Int64>? = nil, receivedBytes: Int64 = 0,
+                isRecovering: Bool = false) {
         self.residentBytes = residentBytes
         self.effectiveBudgetBytes = effectiveBudgetBytes
         self.aheadBytes = aheadBytes
         self.activeRequests = activeRequests
         self.cachedByteRanges = cachedByteRanges
+        self.contiguousByteRange = contiguousByteRange
+        self.receivedBytes = receivedBytes
+        self.isRecovering = isRecovering
     }
 }
 
@@ -55,6 +65,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
     enum ReadResult {
         case bytes(Int32)
         case interrupted
+        case gapUnavailable
         case fallback
         case representationChanged
     }
@@ -71,24 +82,43 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         }
     }
 
-    private enum FetchResult {
-        case body(Data)
+    private struct TransferFailure: Sendable {
+        let status: Int?
+        let networkCode: Int?
+        let retryAfter: TimeInterval?
+        let resolveAgain: Bool
+    }
+
+    private struct TransferEnd: Sendable {
+        let data: Data
+        let failure: TransferFailure?
+    }
+
+    private enum FetchResult: Sendable {
+        case finished(TransferEnd)
         case representationChanged
-        case rateLimited
-        case unavailable
+    }
+
+    private struct Retry {
+        var range: Range<Int64>
+        var failures: Int
+        var notBefore: Date?
+        var resolveAgain: Bool
+        var demandRetryUsed: Bool = false
     }
 
     private struct Download {
         let range: Range<Int64>
         let overlap: Int
+        let resolveAgain: Bool
         var task: URLSessionDataTask?
-        var body: Data?
+        var completed: TransferEnd?
         var superseded = false
     }
 
     private enum Work {
         case fetch(UUID, Download)
-        case store(UUID, Download, Data)
+        case store(UUID, Download, TransferEnd)
         case evict(Chunk)
     }
 
@@ -100,11 +130,13 @@ final class SourceDiskReadAhead: @unchecked Sendable {
     private static let overlapBytes = 256
     private static let maxConcurrentRequests = 4
     private static let resourceTimeout = 25
+    private static let retryDelays: [TimeInterval] = [0.25, 0.75, 2]
 
     let representation: Representation
+    private let sourceURL: URL
     private let directory: URL
     private let leaseFD: Int32
-    private let headers: [String: String]
+    private let headers: @Sendable () -> [String: String]
     private let diagnosticContext: SourceNetworkDiagnostics.Context?
     private let onReceive: @Sendable (Int) -> Void
     private let condition = NSCondition()
@@ -113,6 +145,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
     private var effectiveBudget: Int64
     private var chunks: [Chunk] = []
     private var resident: Int64 = 0
+    private var receivedBytes: Int64 = 0
     private var cursor: Int64 = 0
     private var cursorRevision: UInt64 = 0
     private var urgentRangePending = true
@@ -123,9 +156,11 @@ final class SourceDiskReadAhead: @unchecked Sendable {
     /// Each unfinished download owns its full logical range until it is committed or discarded.
     private var downloads: [UUID: Download] = [:]
     private var reserved: Int64 = 0
-    private var retryAfter: Date?
+    private var originRetryAt: Date?
+    private var retries: [Int64: Retry] = [:]
 
-    init?(representation: Representation, requestedBytes: Int, headers: [String: String],
+    init?(representation: Representation, requestedBytes: Int, sourceURL: URL? = nil,
+          headers: @escaping @Sendable () -> [String: String],
           diagnosticContext: SourceNetworkDiagnostics.Context?, onReceive: @escaping @Sendable (Int) -> Void) {
         let parent = FileManager.default.temporaryDirectory
         guard let free = Self.availableBytes(on: parent) else { return nil }
@@ -142,6 +177,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         }
         leaseFD = fd
         self.representation = representation
+        self.sourceURL = sourceURL ?? representation.url
         self.directory = directory
         self.headers = headers
         self.diagnosticContext = diagnosticContext
@@ -174,6 +210,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         }
         started = true
         if cursorRevision == 0 { cursor = offset }
+        receivedBytes = Int64(seed.count)
         condition.unlock()
         let worker = Thread { [self] in
             autoreleasepool {
@@ -211,7 +248,9 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         return SourceDiskReadAheadStatus(
             residentBytes: resident, effectiveBudgetBytes: effectiveBudget,
             aheadBytes: frontierLocked() - cursor,
-            activeRequests: downloads.values.filter { $0.task != nil }.count, cachedByteRanges: ranges)
+            activeRequests: downloads.values.filter { $0.task != nil && !$0.superseded }.count,
+            cachedByteRanges: ranges, contiguousByteRange: ranges.first { $0.contains(cursor) },
+            receivedBytes: receivedBytes, isRecovering: !retries.isEmpty)
     }
 
     func move(to offset: Int64) {
@@ -237,9 +276,6 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         }
         let started = DispatchTime.now()
         let hardDeadline = started + .seconds(Self.resourceTimeout)
-        var idleDeadline = started + .seconds(8)
-        var observedTask: URLSessionDataTask?
-        var observedBytes: Int64 = 0
         while !closed, cursorRevision == revision, !interrupted() {
             if let failure { return failure }
             if let chunk = chunks.first(where: { $0.range.contains(offset) }) {
@@ -272,23 +308,12 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                 condition.broadcast()
                 return .fallback
             }
-            let now = DispatchTime.now()
-            if let task = downloads.values.first(where: { !$0.superseded && $0.range.contains(offset) })?.task {
-                if observedTask !== task {
-                    observedTask = task
-                    observedBytes = 0
-                }
-                if task.priority < URLSessionTask.highPriority { task.priority = URLSessionTask.highPriority }
-                let received = task.countOfBytesReceived
-                if received > observedBytes {
-                    observedBytes = received
-                    idleDeadline = now + .seconds(8)
-                }
+            if DispatchTime.now() >= hardDeadline || !allowDemandRetryLocked(at: offset) {
+                return .gapUnavailable
             }
-            if now >= min(idleDeadline, hardDeadline) {
-                failure = .fallback
-                condition.broadcast()
-                return .fallback
+            if let task = downloads.values.first(where: { !$0.superseded && $0.range.contains(offset) })?.task,
+               task.priority < URLSessionTask.highPriority {
+                task.priority = URLSessionTask.highPriority
             }
             _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05))
         }
@@ -322,9 +347,14 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         guard !closed, failure == nil, cursor != offset else { return [] }
         cursor = offset
         cursorRevision &+= 1
-        retryAfter = nil
         let frontier = frontierLocked()
         let window = offset..<windowEndLocked()
+        retries = retries.reduce(into: [:]) { retained, item in
+            guard item.value.range.overlaps(window) else { return }
+            var retry = item.value
+            retry.range = max(offset, retry.range.lowerBound)..<retry.range.upperBound
+            retained[retry.range.lowerBound] = retry
+        }
         let hasFrontier = downloads.values.contains { !$0.superseded && $0.range.contains(frontier) }
         urgentRangePending = !hasFrontier && frontier - offset < Self.urgentRangeBytes
         var obsolete: [URLSessionDataTask] = []
@@ -365,8 +395,9 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                 switch work {
                 case .fetch(let id, let download):
                     fetch(id, download: download, using: session)
-                case .store(let id, let download, let body):
-                    store(body, range: download.range, overlap: download.overlap, downloadID: id)
+                case .store(let id, let download, let result):
+                    store(result.data, range: download.range, overlap: download.overlap,
+                          downloadID: id, transferFailure: result.failure)
                 case .evict(let chunk):
                     evict(chunk)
                 }
@@ -396,9 +427,10 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                 return nil
             }
             effectiveBudget = resident + min(initialBudget - resident, max(available, reserved))
-            if let (id, download) = downloads.first(where: { $0.value.body != nil }), let body = download.body {
+            if let (id, download) = downloads.first(where: { $0.value.completed != nil }),
+               let result = download.completed {
                 condition.unlock()
-                return .store(id, download, body)
+                return .store(id, download, result)
             }
             if cursor < representation.size, effectiveBudget == 0 {
                 failure = .fallback
@@ -406,14 +438,16 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                 condition.unlock()
                 return nil
             }
-            if let retryAfter, retryAfter <= Date() { self.retryAfter = nil }
-            if retryAfter == nil, downloads.count < min(Self.maxConcurrentRequests, originLimit),
-               let work = planWorkLocked() {
+            let now = Date()
+            if let originRetryAt, originRetryAt <= now { self.originRetryAt = nil }
+            var wakeAt = originRetryAt
+            if wakeAt == nil, downloads.count < min(Self.maxConcurrentRequests, originLimit),
+               let work = planWorkLocked(now: now, wakeAt: &wakeAt) {
                 condition.unlock()
                 return work
             }
-            if let retryAfter {
-                _ = condition.wait(until: retryAfter)
+            if let wakeAt {
+                _ = condition.wait(until: wakeAt)
             } else {
                 condition.wait()
             }
@@ -421,7 +455,7 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         }
     }
 
-    private func planWorkLocked() -> Work? {
+    private func planWorkLocked(now: Date, wakeAt: inout Date?) -> Work? {
         let end = windowEndLocked()
         guard cursor < end else { return nil }
         let occupied = (chunks.map(\.range) + downloads.values.compactMap { $0.superseded ? nil : $0.range })
@@ -435,6 +469,20 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             }
             start = range.upperBound
             if start >= end { return nil }
+        }
+        // A failed hole owns its retry schedule. Later, already active ranges can
+        // finish, but new speculative holes do not take its place.
+        let retry = retries[start]
+        if let retry {
+            guard let deadline = retry.notBefore else { return nil }
+            if deadline > now {
+                wakeAt = deadline
+                return nil
+            }
+            limit = min(limit, retry.range.upperBound)
+        }
+        if let nextRetry = retries.keys.filter({ $0 > start }).min() {
+            limit = min(limit, nextRetry)
         }
         // A first read can become usable promptly while the other slots fetch full extents.
         let maximum = urgentRangePending && start == frontierLocked() ? Self.urgentRangeBytes : Self.rangeBytes
@@ -450,7 +498,8 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         // Only the new logical interval is reserved and written.
         let previous = occupied.last { $0.upperBound == start }
         let overlap = min(Self.overlapBytes, previous?.count ?? 0)
-        let download = Download(range: start..<(start + count), overlap: overlap)
+        let download = Download(range: start..<(start + count), overlap: overlap,
+                                resolveAgain: retry?.resolveAgain == true)
         let id = UUID()
         downloads[id] = download
         reserved += count
@@ -485,13 +534,13 @@ final class SourceDiskReadAhead: @unchecked Sendable {
     }
 
     private func fetch(_ id: UUID, download: Download, using session: URLSession) {
-        let origin = representation.url
+        let origin = download.resolveAgain ? sourceURL : representation.url
         let budget = OriginRequestBudget.shared
         // Admit the first hole first. A full or paced origin cannot park later holes ahead of
         // a new seek, and ownership stays with the ticket until the actual task completes.
         guard let ticket = budget.tryAcquire(for: origin, label: "source disk read-ahead") else {
             condition.lock()
-            if downloads[id]?.superseded == false { retryAfter = Date(timeIntervalSinceNow: 0.1) }
+            if downloads[id]?.superseded == false { originRetryAt = Date(timeIntervalSinceNow: 0.1) }
             releaseReservationLocked(id)
             condition.unlock()
             return
@@ -501,7 +550,8 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         let wireRange = (range.lowerBound - Int64(download.overlap))..<range.upperBound
         var request = URLRequest(engineURL: origin)
         request.timeoutInterval = 15
-        for (key, value) in headers where key.caseInsensitiveCompare("If-Match") != .orderedSame {
+        let transportHeaders = headers().filter { !["if-match", "range", "accept-encoding"].contains($0.key.lowercased()) }
+        for (key, value) in RedirectHeaderPolicy.scoped(transportHeaders, grantedFor: sourceURL, sentTo: origin) {
             request.setValue(value, forHTTPHeaderField: key)
         }
         request.setValue("bytes=\(wireRange.lowerBound)-\(wireRange.upperBound - 1)", forHTTPHeaderField: "Range")
@@ -515,9 +565,13 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         }
         let task = session.dataTask(with: request)
         task.delegate = BodyReceiver(representation: representation, range: wireRange,
-                                     context: diagnosticContext, onReceive: onReceive) { [weak self] status, result in
-            if let status, AVIOReader.isRateLimitStatus(status) {
-                budget.noteRefusal(for: origin, status: status)
+                                     resolverHeaders: download.resolveAgain ? transportHeaders : nil,
+                                     context: diagnosticContext, onReceive: { [weak self] count in
+            self?.recordReceived(count)
+        }) { [weak self] result in
+            if case .finished(let end) = result, let failure = end.failure,
+               let status = failure.status, AVIOReader.isRateLimitStatus(status) {
+                budget.noteRefusal(for: origin, status: status, retryAfter: failure.retryAfter)
             }
             lease.release()
             self?.finishFetch(id, result: result)
@@ -531,33 +585,69 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         condition.unlock()
     }
 
+    private func recordReceived(_ count: Int) {
+        condition.lock()
+        receivedBytes += Int64(count)
+        condition.unlock()
+        onReceive(count)
+    }
+
     private func finishFetch(_ id: UUID, result: FetchResult) {
         condition.lock()
-        defer { condition.unlock() }
+        var message: String?
+        defer {
+            condition.broadcast()
+            condition.unlock()
+            if let message { EngineLog.emit(message, category: .demux) }
+        }
         guard !closed, failure == nil, let download = downloads[id] else { return }
         guard !download.superseded else {
             releaseReservationLocked(id)
             return
         }
         switch result {
-        case .body(let data):
-            downloads[id]?.task = nil
-            downloads[id]?.body = data
-            retryAfter = nil
+        case .finished(let end):
+            if end.data.count > download.overlap {
+                downloads[id]?.task = nil
+                downloads[id]?.completed = end
+            } else if let failure = end.failure {
+                message = recordRetryLocked(for: download.range, failure: failure)
+                releaseReservationLocked(id)
+            }
         case .representationChanged:
             failure = .representationChanged
             releaseReservationLocked(id)
-        case .rateLimited:
-            releaseReservationLocked(id)
-        case .unavailable:
-            if download.range.contains(frontierLocked()) {
-                failure = .fallback
-            } else {
-                retryAfter = Date(timeIntervalSinceNow: 0.25)
-            }
-            releaseReservationLocked(id)
         }
+    }
+
+    /// Never destroy the committed intervals for a transport failure. If a run of
+    /// speculative attempts is spent, park this hole until a read actually needs it.
+    private func recordRetryLocked(for range: Range<Int64>, failure: TransferFailure) -> String? {
+        let previous = retries[range.lowerBound]
+        let failures = (previous?.failures ?? 0) + 1
+        let retriesLeft = failures <= Self.retryDelays.count
+        let notBefore = retriesLeft
+            ? Date(timeIntervalSinceNow: max(Self.retryDelays[failures - 1], failure.retryAfter ?? 0)) : nil
+        retries[range.lowerBound] = Retry(
+            range: range, failures: failures, notBefore: notBefore,
+            resolveAgain: previous?.resolveAgain == true || (failure.resolveAgain && sourceURL != representation.url),
+            demandRetryUsed: previous?.demandRetryUsed == true
+        )
+        guard failures == 1 || failures == Self.retryDelays.count + 1 else { return nil }
+        return "[SourceDiskReadAhead] range \(range.lowerBound)..<\(range.upperBound) "
+            + "\(retriesLeft ? "retrying" : "waiting for demand") "
+            + "http=\(failure.status.map(String.init) ?? "-") urlError=\(failure.networkCode.map(String.init) ?? "-")"
+            + " retainedBytes=\(resident)"
+    }
+
+    private func allowDemandRetryLocked(at offset: Int64) -> Bool {
+        guard var retry = retries[offset], retry.notBefore == nil else { return true }
+        guard !retry.demandRetryUsed else { return false }
+        retry.demandRetryUsed = true
+        retry.notBefore = Date()
+        retries[offset] = retry
         condition.broadcast()
+        return true
     }
 
     private func releaseReservationLocked(_ id: UUID?) {
@@ -571,8 +661,10 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         !closed && failure == nil && (id.map { downloads[$0]?.superseded == false } ?? true)
     }
 
-    private func store(_ data: Data, range: Range<Int64>, overlap: Int, downloadID: UUID?) {
+    private func store(_ data: Data, range requestedRange: Range<Int64>, overlap: Int,
+                       downloadID: UUID?, transferFailure: TransferFailure? = nil) {
         let payload = data.dropFirst(overlap)
+        let range = requestedRange.lowerBound..<(requestedRange.lowerBound + Int64(payload.count))
         let url = directory.appendingPathComponent(UUID().uuidString)
         let chunk = Chunk(range: range, url: url, leadingOverlap: Array(data.prefix(overlap)),
                           trailingBytes: Array(payload.suffix(Self.overlapBytes)))
@@ -614,8 +706,18 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         if canStoreLocked(downloadID) {
             chunks.insert(chunk, at: index)
             resident += Int64(range.count)
+            let wasRetrying = retries.removeValue(forKey: requestedRange.lowerBound)
+            var message: String?
+            if let transferFailure, range.upperBound < requestedRange.upperBound {
+                message = recordRetryLocked(for: range.upperBound..<requestedRange.upperBound, failure: transferFailure)
+            } else if let wasRetrying, range.upperBound < wasRetrying.range.upperBound {
+                var remainder = wasRetrying
+                remainder.range = range.upperBound..<wasRetrying.range.upperBound
+                retries[remainder.range.lowerBound] = remainder
+            }
             releaseReservationLocked(downloadID)
             condition.unlock()
+            if let message { EngineLog.emit(message, category: .demux) }
         } else {
             condition.unlock()
             // A seek can supersede a completed body during its write. Keep the reservation
@@ -628,24 +730,28 @@ final class SourceDiskReadAhead: @unchecked Sendable {
         }
     }
 
-    /// The delegate admits a header before keeping the body and stops oversized arrivals.
-    /// A complete body is the only thing the coordinator may commit.
+    /// Admit headers before accepting data. On a dropped connection, the exact
+    /// verified prefix already transferred can be committed at its original offset.
     private final class BodyReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         let representation: Representation
         let range: Range<Int64>
+        let resolverHeaders: [String: String]?
         let trace: SourceNetworkDiagnostics.Trace
         let onReceive: @Sendable (Int) -> Void
-        let onComplete: @Sendable (Int?, FetchResult) -> Void
+        let onComplete: @Sendable (FetchResult) -> Void
         private var status: Int?
+        private var retryAfter: TimeInterval?
         private var changed = false
         private var body = Data()
         private var admitted = false
 
         init(representation: Representation, range: Range<Int64>,
+             resolverHeaders: [String: String]?,
              context: SourceNetworkDiagnostics.Context?, onReceive: @escaping @Sendable (Int) -> Void,
-             onComplete: @escaping @Sendable (Int?, FetchResult) -> Void) {
+             onComplete: @escaping @Sendable (FetchResult) -> Void) {
             self.representation = representation
             self.range = range
+            self.resolverHeaders = resolverHeaders
             trace = .init(role: .chunkFetch, context: context)
             self.onReceive = onReceive
             self.onComplete = onComplete
@@ -655,7 +761,14 @@ final class SourceDiskReadAhead: @unchecked Sendable {
                         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                         completionHandler: @escaping (URLRequest?) -> Void) {
             trace.redirect(task: task, response: response, request: request)
-            completionHandler(nil)
+            guard let resolverHeaders else {
+                status = response.statusCode
+                completionHandler(nil)
+                return
+            }
+            var next = redirectPreservingHeaders(task: task, newRequest: request, extraHeaders: resolverHeaders)
+            representation.applyConditions(to: &next)
+            completionHandler(next)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -663,9 +776,12 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             trace.response(task: dataTask, response: response)
             if let http = response as? HTTPURLResponse {
                 status = http.statusCode
-                changed = http.statusCode == 412 || (http.statusCode == 206
-                    && http.value(forHTTPHeaderField: "ETag") != representation.etag)
+                let delay = AVIOReader.parseRetryAfter(http)
+                retryAfter = delay > 0 ? delay : nil
                 let received = Representation(response: http, start: range.lowerBound, end: range.upperBound - 1)
+                if http.url == representation.url {
+                    changed = http.statusCode == 412 || (received.map { $0 != representation } == true)
+                }
                 admitted = received == representation
                     && (response.expectedContentLength < 0 || response.expectedContentLength == Int64(range.count))
             }
@@ -687,15 +803,18 @@ final class SourceDiskReadAhead: @unchecked Sendable {
             let result: FetchResult
             if changed {
                 result = .representationChanged
-            } else if admitted, error == nil, body.count == range.count {
-                result = .body(body)
-            } else if let status, AVIOReader.isRateLimitStatus(status) {
-                result = .rateLimited
+            } else if admitted, body.count == range.count {
+                result = .finished(TransferEnd(data: body, failure: nil))
             } else {
-                result = .unavailable
+                let resolveAgain = status.map { AVIOReader.isResolvedExpiryStatus($0) || (300..<400).contains($0) } ?? false
+                result = .finished(TransferEnd(
+                    data: admitted ? body : Data(),
+                    failure: TransferFailure(status: status, networkCode: SourceNetworkDiagnostics.urlErrorCode(error),
+                                             retryAfter: retryAfter, resolveAgain: resolveAgain)
+                ))
             }
             body = Data()
-            onComplete(status, result)
+            onComplete(result)
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {

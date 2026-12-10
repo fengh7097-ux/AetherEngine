@@ -1924,7 +1924,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
 
         guard let cache = SourceDiskReadAhead(
-            representation: identity, requestedBytes: requested, headers: headers(for: identity.url),
+            representation: identity, requestedBytes: requested, sourceURL: url,
+            headers: { [weak self] in self?.extraHeaders ?? [:] },
             diagnosticContext: diagnosticContext, onReceive: { [weak self] in self?.addBytesFetched($0) }
         ) else {
             EngineLog.emit("[SourceDiskReadAhead] unavailable: temporary disk budget or directory", category: .demux)
@@ -2639,6 +2640,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             return bytes
         case .interrupted:
             if readDeadlinePassedOrAborted { readDeadlineFired = true }
+            return FFmpegErr.eio
+        case .gapUnavailable:
+            EngineLog.emit("[SourceDiskReadAhead] byte gap at \(offset) outlived foreground read budget",
+                           category: .demux)
             return FFmpegErr.eio
         case .representationChanged:
             winCond.lock()
@@ -5250,7 +5255,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     }
 
     /// Parses delta-seconds Retry-After; HTTP-date form falls back to expo backoff. Cap 15s.
-    private static func parseRetryAfter(_ http: HTTPURLResponse) -> TimeInterval {
+    static func parseRetryAfter(_ http: HTTPURLResponse) -> TimeInterval {
         guard let raw = http.value(forHTTPHeaderField: "Retry-After"),
               let seconds = TimeInterval(raw.trimmingCharacters(in: .whitespaces)) else {
             return 0

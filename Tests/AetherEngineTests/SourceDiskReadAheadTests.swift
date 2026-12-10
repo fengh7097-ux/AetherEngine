@@ -128,6 +128,42 @@ struct SourceDiskReadAheadTests {
         #expect(starts.filter { $0.hasPrefix("bytes=0-") }.count == 1)
     }
 
+    @Test("A short 206 keeps its validated prefix and resumes from the first missing byte")
+    func truncatedResponseKeepsPrefix() async throws {
+        let block = 1 << 20
+        let budget = block + (8 << 20)
+        let bytes = Data(repeating: 0x67, count: budget + block)
+        let truncate = ProbeTestGate()
+        let repair = ProbeTestGate()
+        let origin = try ProbeHTTPTestOrigin(data: bytes, response: { request, _ in
+            if request.range?.hasPrefix("bytes=\(block - 256)-") == true {
+                truncate.wait()
+                guard let response = Self.pinnedResponse(to: request, bytes: bytes) else { return nil }
+                // Keep the original Content-Length, then close after one logical block.
+                return Data(response.dropLast((8 << 20) - block))
+            }
+            if request.range?.hasPrefix("bytes=0-") == false { repair.wait() }
+            return Self.pinnedResponse(to: request, bytes: bytes)
+        })
+        defer { truncate.open(); repair.open(); origin.stop() }
+        let cache = try Self.makeCache(origin, size: bytes.count, budget: budget)
+        defer { cache.close() }
+        cache.start(offset: 0, seed: Data())
+        try await waitFor { truncate.entered && cache.status?.aheadBytes == Int64(block) }
+        truncate.open()
+        try await waitFor { repair.entered || cache.status == nil }
+
+        let repairing = try #require(cache.status)
+        #expect(repairing.isRecovering)
+        #expect(repairing.aheadBytes == Int64(2 * block))
+        #expect(repairing.contiguousByteRange == 0..<Int64(2 * block))
+        #expect(origin.requests.contains { $0.range?.hasPrefix("bytes=\(2 * block - 256)-") == true })
+        repair.open()
+        try await waitFor { cache.status?.aheadBytes == Int64(budget) || cache.status == nil }
+        #expect(cache.status?.isRecovering == false)
+        #expect(cache.status?.cachedByteRanges == [0..<Int64(budget)])
+    }
+
     @Test("The disk budget rolls across sequential playback and refills while consumption is paused")
     func rollingWindowReusesConsumedSpace() async throws {
         let megabyte = 1 << 20
@@ -165,6 +201,7 @@ struct SourceDiskReadAheadTests {
                 #expect(snapshot.cachedByteRanges == [Int64(position)..<Int64(position + budget)])
             }
         }
+        #expect((cache.status?.receivedBytes ?? 0) > Int64(budget))
     }
 
     @Test("A matching ETag does not hide a mismatched out-of-order range boundary")
@@ -206,7 +243,7 @@ struct SourceDiskReadAheadTests {
         ]))
         let representation = try #require(SourceDiskReadAhead.Representation(response: response, start: 0, end: 0))
         let cache = SourceDiskReadAhead(representation: representation, requestedBytes: budget,
-                                        headers: [:], diagnosticContext: nil, onReceive: { _ in })
+                                        headers: { [:] }, diagnosticContext: nil, onReceive: { _ in })
         return try #require(cache)
     }
 
@@ -299,7 +336,8 @@ struct SourceDiskReadAheadTests {
         try await waitFor { reader.sourceDiskReadAheadStatus?.aheadBytes == (1 << 20) }
         let resolves = source.requests(to: "/resolve").count
         let cdnRequests = cdn.requests.count
-        // One refusal ends speculative disk prefetch, the next makes AVIO discard the CDN pin.
+        // The speculative retry re-enters through the resolver, with the same pinned
+        // representation applied only to the CDN hop.
         cdn.replyNext("/movie", statuses: [403, 403])
         #expect(reader.seek(offset: Int64(destination), whence: 0) == Int64(destination))
         var byte: UInt8 = 0
@@ -308,6 +346,7 @@ struct SourceDiskReadAheadTests {
         #expect(source.requests(to: "/resolve").count > resolves)
         #expect(source.requests(to: "/resolve").dropFirst(resolves).allSatisfy { $0.headers["if-match"] == nil })
         #expect(cdn.requests.dropFirst(cdnRequests).allSatisfy { $0.headers["if-match"] == "\"pinned\"" })
+        #expect(reader.sourceDiskReadAheadStatus != nil)
     }
 
     @Test("Returning to an offset whose request was cancelled leaves disk prefetch active")
